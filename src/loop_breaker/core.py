@@ -511,7 +511,7 @@ class Breaker:
             raise self._trip(
                 LoopDetected,
                 "no_progress",
-                f"{self._stale} steps in a row made no progress (no new results and no new calls)",
+                f"{self._stale} steps in a row made no progress (nothing new came back)",
                 self.no_progress_steps,
                 self._stale,
             )
