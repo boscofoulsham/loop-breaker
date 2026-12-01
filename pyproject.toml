@@ -65,3 +65,4 @@ include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml", "demo.tape"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+pythonpath = ["tests"]

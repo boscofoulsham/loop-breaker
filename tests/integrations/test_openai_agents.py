@@ -89,10 +89,10 @@ def test_looping_agent_is_stopped():
     trip = find_trip(ei.value)
     assert isinstance(trip, LoopDetected), repr(ei.value)
     assert trip is breaker.tripped
-    assert TOOL_RUNS == ["weather in Paris"] * 3
+    assert TOOL_RUNS == ["weather in Paris"] * 4
     r = trip.report
-    assert r.steps == 3 and r.blocked.tool == "search"
-    assert r.input_tokens == 400 and r.output_tokens == 40
+    assert r.steps == 4 and r.blocked.tool == "search"
+    assert r.input_tokens == 500 and r.output_tokens == 50
     assert r.recent[0].result == "no results"
 
 

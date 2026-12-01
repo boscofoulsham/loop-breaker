@@ -13,6 +13,7 @@ from loop_breaker.demo import run_toy_agent
 from loop_breaker.replay import ReplayClock, read_events, replay
 
 FIXTURES = Path(__file__).parent / "fixtures"
+EXAMPLE = Path(__file__).resolve().parents[1] / "src" / "loop_breaker" / "examples" / "claude_stream.jsonl"
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 
@@ -38,12 +39,12 @@ def test_toy_agent_that_loops_forever_is_stopped_with_the_right_report():
     assert isinstance(trip, LoopDetected)
     r = trip.report
     assert r.reason == "repeat"
-    assert r.steps == 5  # turns 1-5 ran, turn 6 was blocked
-    assert r.blocked.tool == "search" and r.blocked.index == 6
-    assert [s.index for s in r.recent] == [1, 2, 3, 4, 5]
+    assert r.steps == 6  # turns 1-6 ran, turn 7 was blocked
+    assert r.blocked.tool == "search" and r.blocked.index == 7
+    assert [s.index for s in r.recent] == [1, 2, 3, 4, 5, 6]
     assert all(s.result == "no results" for s in r.recent)
     assert r.tokens > 0
-    assert len(lines) == 6
+    assert len(lines) == 7
 
 
 def test_toy_agent_hits_the_step_budget_when_loop_detection_is_off():
@@ -72,7 +73,7 @@ def test_cli_demo():
     p = run_cli("demo")
     assert p.returncode == 0, p.stderr
     assert "turn 1: model asks for search('weather in Paris')" in p.stdout
-    assert "loop-breaker stopped [toy-agent]: search was called 4 times with near-identical arguments" in p.stdout
+    assert "loop-breaker stopped [toy-agent]: search was called 5 times with near-identical arguments" in p.stdout
     assert "blocked  search" in p.stdout
 
 
@@ -81,39 +82,41 @@ def test_cli_version():
     assert p.returncode == 0 and "loop-breaker 0.1.0" in p.stdout
 
 
-def test_cli_replay_claude_stream_json_finds_the_edit_loop():
-    p = run_cli("replay", str(FIXTURES / "claude_stream.jsonl"))
+def test_cli_replay_claude_stream_json_finds_the_test_loop():
+    p = run_cli("replay", str(EXAMPLE))
     assert p.returncode == 2, p.stderr
-    assert "replayed claude trace: 12 tool calls in file" in p.stdout
-    assert "would have stopped before tool call 9 of 12" in p.stdout
-    assert "Edit was called 4 times with the same arguments" in p.stdout
+    assert "replayed claude trace: 18 tool calls in file" in p.stdout
+    assert "would have stopped before tool call 12 of 18" in p.stdout
+    # the Edit results changed once ("updated", then "not found"), so the
+    # repeat that stops it is the 4th identical failing test run
+    assert "Bash was called 5 times with the same arguments in the last 9 steps and got the same result each time" in p.stdout
 
 
 def test_cli_replay_json_output():
-    p = run_cli("replay", str(FIXTURES / "claude_stream.jsonl"), "--json")
+    p = run_cli("replay", str(EXAMPLE), "--json")
     assert p.returncode == 2
     d = json.loads(p.stdout)
     assert d["reason"] == "repeat" and d["format"] == "claude"
-    assert d["steps"] == 8 and d["blocked"]["tool"] == "Edit"
+    assert d["steps"] == 11 and d["blocked"]["tool"] == "Bash"
     # the parallel Read + Grep share one message id: usage is counted once.
-    # The 4th Edit was requested (its model call is counted) but blocked.
-    assert d["input_tokens"] == 2400 + sum(2600 + 300 * i for i in range(4)) + sum(2800 + 300 * i for i in range(3))
+    # The 5th Bash was requested (its model call is counted) but blocked.
+    assert d["input_tokens"] == 2400 + sum(2600 + 300 * i for i in range(5)) + sum(2800 + 300 * i for i in range(5))
 
 
 def test_cli_replay_claude_time_budget_uses_timestamps():
-    p = run_cli("replay", str(FIXTURES / "claude_stream.jsonl"), "--max-seconds", "60", "--loop-threshold", "0")
+    p = run_cli("replay", str(EXAMPLE), "--max-seconds", "60", "--loop-threshold", "0")
     assert p.returncode == 2
     assert "over max_seconds=60" in p.stdout
 
 
 def test_cli_replay_claude_cost_from_result_line():
-    p = run_cli("replay", str(FIXTURES / "claude_stream.jsonl"), "--loop-threshold", "0", "--max-cost-usd", "0.4")
+    p = run_cli("replay", str(EXAMPLE), "--loop-threshold", "0", "--max-cost-usd", "0.5")
     assert p.returncode == 2
-    assert "spent $0.4123, over max_cost_usd=$0.4" in p.stdout
+    assert "spent $0.6187, over max_cost_usd=$0.5" in p.stdout
 
 
 def test_cli_replay_clean_run_exits_zero():
-    p = run_cli("replay", str(FIXTURES / "claude_stream.jsonl"), "--loop-threshold", "0")
+    p = run_cli("replay", str(EXAMPLE), "--loop-threshold", "0")
     assert p.returncode == 0, p.stdout
     assert "no limit hit" in p.stdout
 
@@ -128,9 +131,9 @@ def test_cli_replay_generic_trace_no_progress():
 
 
 def test_cli_replay_from_stdin():
-    data = "\n".join(json.dumps({"tool": "ping", "args": {}}) for _ in range(5))
+    data = "\n".join(json.dumps({"tool": "ping", "args": {}}) for _ in range(6))
     p = run_cli("replay", "-", stdin=data)
-    assert p.returncode == 2 and "ping was called 4 times" in p.stdout
+    assert p.returncode == 2 and "ping was called 5 times" in p.stdout
 
 
 def test_cli_replay_missing_file_and_bad_limits():
@@ -153,16 +156,35 @@ def test_cli_replay_warns_about_bad_lines_and_missing_timestamps(tmp_path):
 
 
 def test_replay_library_api_matches_cli():
-    lines = (FIXTURES / "claude_stream.jsonl").read_text().splitlines()
+    lines = (EXAMPLE).read_text().splitlines()
     events, fmt, warnings = read_events(lines)
     assert fmt == "claude" and not warnings
     clock = ReplayClock()
     b = Breaker(clock=clock)
     res = replay(events, b, clock)
     assert isinstance(res.trip, LoopDetected)
-    assert res.tool_calls_in_file == 12 and res.timed
+    assert res.tool_calls_in_file == 18 and res.timed
 
 
 def test_unknown_format_raises():
     with pytest.raises(ValueError):
         read_events(["{}"], "xml")
+
+
+def test_cli_replay_example_flag_works_without_a_clone():
+    p = run_cli("replay", "--example")
+    assert p.returncode == 2
+    assert "would have stopped before tool call 12 of 18" in p.stdout
+    assert run_cli("replay").returncode == 1
+    assert run_cli("replay", str(EXAMPLE), "--example").returncode == 1
+
+
+def test_cli_replay_rejects_garbage_loudly(tmp_path):
+    f = tmp_path / "t.jsonl"
+    f.write_text("[1, 2]\n\"text\"\n", encoding="utf-8")
+    p = run_cli("replay", str(f))
+    assert p.returncode == 1
+    assert "found no tool calls or usage" in p.stderr and "not an object" in p.stderr
+    f.write_text('{"tool": "a", "cost": "lots"}\n', encoding="utf-8")
+    p = run_cli("replay", str(f))
+    assert p.returncode == 1 and "cost must be a number" in p.stderr and "Traceback" not in p.stderr

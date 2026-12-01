@@ -31,6 +31,7 @@ as ``__cause__``; ``find_trip`` digs it out.
 from __future__ import annotations
 
 import threading
+import weakref
 from typing import Any
 
 try:
@@ -46,15 +47,39 @@ __all__ = ["LoopBreakerHooks"]
 
 
 class LoopBreakerHooks(RunHooks):  # type: ignore[misc]
-    """Pass as ``Runner.run(..., hooks=LoopBreakerHooks(breaker))``."""
+    """Pass as ``Runner.run(..., hooks=LoopBreakerHooks(breaker))``.
 
-    def __init__(self, breaker: Breaker) -> None:
+    The breaker is reset when a new run starts (a new run context reaches
+    ``on_llm_start``), so reusing one hooks object for runs one after another
+    is fine. Runs going at the same time need a hooks object and a breaker
+    each (``breaker.fresh()``). Pass ``reset_each_run=False`` to keep one
+    budget across several runs.
+    """
+
+    def __init__(self, breaker: Breaker, *, reset_each_run: bool = True) -> None:
         super().__init__()
         self.breaker = breaker
+        self.reset_each_run = reset_each_run
         self._steps: dict[str, Step] = {}
         self._lock = threading.Lock()
+        self._run_ref: Any = None
+
+    def _maybe_new_run(self, context: Any) -> None:
+        if not self.reset_each_run:
+            return
+        with self._lock:
+            current = self._run_ref() if self._run_ref is not None else None
+            if current is context:
+                return
+            try:
+                self._run_ref = weakref.ref(context)
+            except TypeError:  # pragma: no cover - contexts are plain dataclasses
+                self._run_ref = lambda: context
+            self._steps.clear()
+        self.breaker.new_run()
 
     async def on_llm_start(self, context: Any, agent: Any, system_prompt: Any, input_items: Any) -> None:
+        self._maybe_new_run(context)
         self.breaker.check()
 
     async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:

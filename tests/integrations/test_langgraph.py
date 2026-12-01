@@ -76,9 +76,9 @@ def test_looping_graph_is_stopped():
     with pytest.raises(LoopDetected) as ei:
         app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
     r = ei.value.report
-    assert r.steps == 3 and r.blocked.tool == "search"
-    assert TOOL_RUNS == ["weather in Paris"] * 3  # the 4th call never ran
-    assert r.input_tokens == 400 and r.output_tokens == 40  # 4 model calls
+    assert r.steps == 4 and r.blocked.tool == "search"
+    assert TOOL_RUNS == ["weather in Paris"] * 4  # the 5th call never ran
+    assert r.input_tokens == 500 and r.output_tokens == 50  # 5 model calls
     assert r.recent[0].result == "no results"
 
 
@@ -118,3 +118,20 @@ def test_still_stops_when_toolnode_swallows_errors():
     with pytest.raises(LoopDetected):
         app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
     assert len(TOOL_RUNS) == 2
+
+
+def test_reused_callback_resets_between_runs():
+    breaker = Breaker(max_steps=3)
+    cb = LoopBreakerCallback(breaker)
+    for _ in range(3):  # 2 tool calls per run; max_steps=3 is per run
+        out = build_graph(finishing_messages()).invoke({"messages": [("user", "q")]}, config={"callbacks": [cb]})
+        assert out["messages"][-1].content == "Sunny in both."
+        assert breaker.steps == 2 and breaker.tripped is None
+
+
+def test_reset_each_run_false_keeps_one_budget():
+    breaker = Breaker(max_steps=3)
+    cb = LoopBreakerCallback(breaker, reset_each_run=False)
+    build_graph(finishing_messages()).invoke({"messages": [("user", "q")]}, config={"callbacks": [cb]})
+    with pytest.raises(BudgetExceeded):
+        build_graph(finishing_messages()).invoke({"messages": [("user", "q")]}, config={"callbacks": [cb]})

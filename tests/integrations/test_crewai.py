@@ -76,9 +76,9 @@ def test_looping_crew_is_stopped():
     # just before it, but it keeps asking the model; the tool ran once.
     assert TOOL_RUNS == ["weather in Paris"]
     r = trip.report
-    assert r.steps == 3 and r.blocked.tool == "search"
+    assert r.steps == 4 and r.blocked.tool == "search"
     assert r.recent[0].result is not None and "no results" in r.recent[0].result
-    assert r.input_tokens == 400 and r.output_tokens == 40
+    assert r.input_tokens == 500 and r.output_tokens == 50
 
 
 def test_hooks_are_removed_after_the_block():
@@ -117,3 +117,19 @@ def test_finishing_crew_is_untouched():
         out = kickoff(lambda n: {1: "weather in Paris", 2: "weather in Lyon"}.get(n))
     assert "Sunny" in str(out)
     assert breaker.tripped is None and breaker.steps == 2
+
+
+def test_reusing_a_breaker_for_a_second_guard_block_starts_fresh():
+    breaker = Breaker(max_steps=3)
+    for _ in range(2):
+        with guard(breaker):
+            out = kickoff(lambda n: {1: "weather in Paris", 2: "weather in Lyon"}.get(n))
+        assert "Sunny" in str(out) and breaker.steps == 2
+
+
+def test_token_budget_crossed_on_the_final_answer_still_raises():
+    breaker = Breaker(max_tokens=150, loop_threshold=None)
+    with guard(breaker):
+        with pytest.raises(Exception) as ei:
+            kickoff(lambda n: "weather in Paris" if n == 1 else None)
+    assert find_trip(ei.value).reason == "tokens"

@@ -204,7 +204,7 @@ def test_huge_args_are_fast_enough():
 
 
 def test_huge_identical_args_still_loop():
-    b = Breaker()
+    b = Breaker(loop_threshold=4)  # builder: default is now 5
     big = {"content": "y" * 500_000}
     for _ in range(3):
         b.step("write", big)
@@ -271,7 +271,7 @@ def test_loop_threshold_boundary_and_window_edge():
 
 def test_reset_clears_trip_history_and_clock():
     c = Clock()
-    b = Breaker(max_seconds=10, clock=c)
+    b = Breaker(max_seconds=10, clock=c, loop_threshold=4)  # builder: default is now 5
     for _ in range(3):
         b.step("t", 1)
     with pytest.raises(LoopDetected):
@@ -382,7 +382,7 @@ def test_concurrent_steps_over_budget_trip_once_with_same_exception():
 
 
 def test_async_guard_concurrent_gather_blocks_the_fourth():
-    b = Breaker()
+    b = Breaker(loop_threshold=4)  # builder: default is now 5
     runs = []
 
     @b.guard

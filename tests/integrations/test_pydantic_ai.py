@@ -25,7 +25,7 @@ TOOL_RUNS = []
 NO_LIMITS = UsageLimits(request_limit=None)
 
 
-def make_agent(script, breaker, cost=None):
+def make_agent(script, breaker, cost=None, per_run=False):
     calls = {"n": 0}
 
     def model_fn(messages, info: AgentInfo):
@@ -38,7 +38,8 @@ def make_agent(script, breaker, cost=None):
             return ModelResponse(parts=[TextPart("done")], usage=usage)
         return ModelResponse(parts=[ToolCallPart("search", {"query": q})], usage=usage)
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[LoopBreakerCapability(breaker)])
+    # per_run=False: these tests share one breaker so they can read its state
+    agent = Agent(FunctionModel(model_fn), capabilities=[LoopBreakerCapability(breaker, per_run=per_run)])
 
     @agent.tool_plain
     def search(query: str) -> str:
@@ -60,9 +61,9 @@ def test_looping_agent_is_stopped_with_our_exception():
     with pytest.raises(LoopDetected) as ei:
         agent.run_sync("weather?", usage_limits=NO_LIMITS)
     r = ei.value.report
-    assert TOOL_RUNS == ["weather in Paris"] * 3
-    assert r.steps == 3 and r.blocked.tool == "search"
-    assert r.input_tokens == 400 and r.output_tokens == 40
+    assert TOOL_RUNS == ["weather in Paris"] * 4
+    assert r.steps == 4 and r.blocked.tool == "search"
+    assert r.input_tokens == 500 and r.output_tokens == 50
     assert r.recent[0].result == "no results"
 
 
@@ -106,3 +107,28 @@ def test_framework_usage_limits_still_apply_first_when_tighter():
     with pytest.raises(UsageLimitExceeded):
         agent.run_sync("weather?", usage_limits=UsageLimits(request_limit=3))
     assert breaker.tripped is None
+
+
+def test_default_gives_each_run_its_own_copy_and_exposes_the_last_one():
+    template = Breaker(max_steps=3)
+    cap = LoopBreakerCapability(template)
+    calls = {"n": 0}
+
+    def model_fn(messages, info):
+        calls["n"] += 1
+        n = sum(1 for m in messages if isinstance(m, ModelResponse)) + 1
+        if n <= 2:
+            return ModelResponse(parts=[ToolCallPart("search", {"query": f"q{n}"})])
+        return ModelResponse(parts=[TextPart("done")])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[cap])
+
+    @agent.tool_plain
+    def search(query: str) -> str:
+        """Search."""
+        return "r"
+
+    for _ in range(3):  # 6 searches in total, 2 per run: fine with max_steps=3
+        assert agent.run_sync("hi").output == "done"
+    assert template.steps == 0 and template.tripped is None
+    assert cap.last_breaker is not template and cap.last_breaker.steps == 2

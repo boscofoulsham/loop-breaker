@@ -63,7 +63,7 @@ def _clear():
 
 
 def test_parallel_identical_calls_in_one_response():
-    breaker = Breaker()
+    breaker = Breaker(loop_threshold=4)  # builder: default is now 5
     model = Scripted(lambda n: [call(f"{n}_{k}", "search", '{"query": "x"}') for k in range(6)])
     agent = Agent(name="a", instructions="x", model=model, tools=[search], model_settings=ModelSettings(parallel_tool_calls=True))
     with pytest.raises(Exception) as ei:
@@ -80,23 +80,25 @@ def test_fp_polling_tool_with_changing_results():
     assert result.final_output == "done"
 
 
-def test_reused_hooks_and_breaker_need_reset_between_runs():
+def test_reused_hooks_and_breaker_reset_between_runs():
+    # Builder fix for M1: a new run (new run context) resets the breaker.
+    # (This test pinned the old no-reset behaviour in the review commit.)
     breaker = Breaker(max_steps=3, loop_threshold=None)
     hooks = LoopBreakerHooks(breaker)
-    for _ in range(2):
+    for _ in range(3):
         model = Scripted(lambda n: [call(n, "search", '{"query": "q%d"}' % n)] if n <= 2 else [text("ok")])
         agent = Agent(name="a", instructions="x", model=model, tools=[search])
-        try:
+        assert asyncio.run(Runner.run(agent, "q", hooks=hooks, max_turns=20)).final_output == "ok"
+        assert breaker.steps == 2
+    # opting out keeps one budget across runs
+    shared = Breaker(max_steps=3, loop_threshold=None)
+    hooks = LoopBreakerHooks(shared, reset_each_run=False)
+    with pytest.raises(Exception) as ei:
+        for _ in range(2):
+            model = Scripted(lambda n: [call(n, "search", '{"query": "q%d"}' % n)] if n <= 2 else [text("ok")])
+            agent = Agent(name="a", instructions="x", model=model, tools=[search])
             asyncio.run(Runner.run(agent, "q", hooks=hooks, max_turns=20))
-        except Exception as e:
-            assert find_trip(e) is not None and find_trip(e).reason == "steps"
-            break
-    else:
-        pytest.fail("second run should have hit the shared step budget (no auto reset)")
-    breaker.reset()
-    model = Scripted(lambda n: [call(n, "search", '{"query": "q%d"}' % n)] if n <= 2 else [text("ok")])
-    agent = Agent(name="a", instructions="x", model=model, tools=[search])
-    assert asyncio.run(Runner.run(agent, "q", hooks=hooks, max_turns=20)).final_output == "ok"
+    assert find_trip(ei.value).reason == "steps"
 
 
 def test_streamed_run_is_stopped():

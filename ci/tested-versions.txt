@@ -6,3 +6,4 @@ langchain-core==1.8.5
 openai-agents==0.26.1
 pydantic-ai-slim==2.77.0
 crewai==1.15.47
+langchain==1.5.2

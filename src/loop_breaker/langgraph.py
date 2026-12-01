@@ -73,16 +73,47 @@ def _usage_from_result(response: Any) -> tuple[int | None, int | None]:
 
 
 class LoopBreakerCallback(BaseCallbackHandler):
-    """Feeds every tool call and model call in a LangChain/LangGraph run to a Breaker."""
+    """Feeds every tool call and model call in a LangChain/LangGraph run to a Breaker.
+
+    The breaker is reset when a new top-level run starts (``invoke``,
+    ``ainvoke``, ``stream``...), so one callback can be reused for runs one
+    after another. Runs going at the same time need a callback and a breaker
+    each (``breaker.fresh()``). Pass ``reset_each_run=False`` to keep one
+    budget across several runs.
+    """
 
     raise_error = True  # re-raise instead of logging
     run_inline = True  # run in the caller's thread/loop so the raise reaches the run
 
-    def __init__(self, breaker: Breaker) -> None:
+    def __init__(self, breaker: Breaker, *, reset_each_run: bool = True) -> None:
         super().__init__()
         self.breaker = breaker
+        self.reset_each_run = reset_each_run
         self._steps: dict[UUID, Step] = {}
+        self._roots: set[UUID] = set()
         self._lock = threading.Lock()
+
+    # run boundaries ----------------------------------------------------------
+
+    def on_chain_start(self, serialized: Any, inputs: Any, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+        if parent_run_id is not None:
+            return
+        with self._lock:
+            first = not self._roots
+            self._roots.add(run_id)
+        if first and self.reset_each_run:
+            self.breaker.new_run()
+
+    def _root_done(self, run_id: UUID, parent_run_id: UUID | None) -> None:
+        if parent_run_id is None:
+            with self._lock:
+                self._roots.discard(run_id)
+
+    def on_chain_end(self, outputs: Any, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+        self._root_done(run_id, parent_run_id)
+
+    def on_chain_error(self, error: BaseException, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+        self._root_done(run_id, parent_run_id)
 
     # model calls -----------------------------------------------------------
 

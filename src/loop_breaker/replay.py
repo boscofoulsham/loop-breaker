@@ -24,13 +24,29 @@ Two input formats, one JSON object per line:
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Iterable, Iterator
 
 from .core import Breaker, BreakerTripped, Step
 
-__all__ = ["Event", "ReplayClock", "ReplayResult", "read_events", "replay"]
+__all__ = ["Event", "ReplayClock", "ReplayResult", "TraceError", "read_events", "replay"]
+
+
+class TraceError(ValueError):
+    """The trace can't be replayed (bad numbers, nothing recognisable...)."""
+
+    warnings: list[str] = []
+
+
+def _num(obj: dict[str, Any], key: str, where: str) -> float | None:
+    """A finite number from ``obj[key]``, None if missing; TraceError otherwise."""
+    if key not in obj or obj[key] is None:
+        return None
+    v = obj[key]
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")):
+        raise TraceError(f"{where}: {key} must be a number, got {json.dumps(v, default=str)[:40]}")
+    return v
 
 
 @dataclass
@@ -90,7 +106,7 @@ def _text(content: Any) -> Any:
     return content
 
 
-def _claude_events(obj: dict[str, Any], seen_ids: set[str]) -> Iterator[Event]:
+def _claude_events(obj: dict[str, Any], seen_ids: set[str], where: str) -> Iterator[Event]:
     typ = obj.get("type")
     t = _ts(obj.get("timestamp"))
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
@@ -103,10 +119,11 @@ def _claude_events(obj: dict[str, Any], seen_ids: set[str]) -> Iterator[Event]:
             yield Event(
                 "usage",
                 t=t,
-                input_tokens=int(usage.get("input_tokens") or 0),
-                output_tokens=int(usage.get("output_tokens") or 0),
+                input_tokens=int(_num(usage, "input_tokens", where) or 0),
+                output_tokens=int(_num(usage, "output_tokens", where) or 0),
             )
-        for block in msg.get("content") or []:
+        content = msg.get("content")
+        for block in content if isinstance(content, list) else []:
             if isinstance(block, dict) and block.get("type") == "tool_use":
                 yield Event("tool", t=t, tool=str(block.get("name", "tool")), args=block.get("input"), call_id=block.get("id"))
     elif typ == "user":
@@ -120,17 +137,18 @@ def _claude_events(obj: dict[str, Any], seen_ids: set[str]) -> Iterator[Event]:
             yield Event("cost_total", t=t, cost=float(cost))
 
 
-def _generic_events(obj: dict[str, Any]) -> Iterator[Event]:
+def _generic_events(obj: dict[str, Any], where: str) -> Iterator[Event]:
     t = _ts(obj.get("t", obj.get("timestamp")))
     has_usage = any(k in obj for k in ("input_tokens", "output_tokens", "tokens", "cost"))
     if has_usage:
+        i, o, tok = (_num(obj, k, where) for k in ("input_tokens", "output_tokens", "tokens"))
         yield Event(
             "usage",
             t=t,
-            input_tokens=obj.get("input_tokens"),
-            output_tokens=obj.get("output_tokens"),
-            tokens=obj.get("tokens"),
-            cost=obj.get("cost"),
+            input_tokens=None if i is None else int(i),
+            output_tokens=None if o is None else int(o),
+            tokens=None if tok is None else int(tok),
+            cost=_num(obj, "cost", where),
         )
     if "tool" in obj:
         yield Event("tool", t=t, tool=str(obj["tool"]), args=obj.get("args"), call_id=obj.get("id"))
@@ -150,8 +168,14 @@ def detect_format(objs: list[dict[str, Any]]) -> str:
 
 
 def read_events(lines: Iterable[str], fmt: str = "auto") -> tuple[list[Event], str, list[str]]:
-    """Parse JSONL lines into events. Returns (events, format used, warnings)."""
-    objs: list[dict[str, Any]] = []
+    """Parse JSONL lines into events. Returns (events, format used, warnings).
+
+    Raises ``TraceError`` for a bad number or a file with nothing in it that
+    could be replayed, so a broken trace is never reported as a clean run.
+    """
+    if fmt not in ("auto", "claude", "generic"):
+        raise TraceError(f"unknown format {fmt!r} (use auto, claude or generic)")
+    objs: list[tuple[int, dict[str, Any]]] = []
     warnings: list[str] = []
     for n, line in enumerate(lines, 1):
         line = line.strip()
@@ -159,19 +183,26 @@ def read_events(lines: Iterable[str], fmt: str = "auto") -> tuple[list[Event], s
             continue
         try:
             obj = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             warnings.append(f"line {n}: not JSON, skipped")
             continue
-        if isinstance(obj, dict):
-            objs.append(obj)
+        if not isinstance(obj, dict):
+            warnings.append(f"line {n}: a JSON {type(obj).__name__}, not an object, skipped")
+            continue
+        objs.append((n, obj))
     if fmt == "auto":
-        fmt = detect_format(objs)
-    if fmt not in ("claude", "generic"):
-        raise ValueError(f"unknown format {fmt!r} (use auto, claude or generic)")
+        fmt = detect_format([o for _, o in objs])
     events: list[Event] = []
     seen_ids: set[str] = set()
-    for obj in objs:
-        events.extend(_claude_events(obj, seen_ids) if fmt == "claude" else _generic_events(obj))
+    for n, obj in objs:
+        where = f"line {n}"
+        events.extend(_claude_events(obj, seen_ids, where) if fmt == "claude" else _generic_events(obj, where))
+    if not events:
+        err = TraceError(
+            f"found no tool calls or usage to replay (read it as {fmt} JSONL: one JSON object per line)"
+        )
+        err.warnings = warnings
+        raise err
     return events, fmt, warnings
 
 
@@ -179,9 +210,7 @@ def read_events(lines: Iterable[str], fmt: str = "auto") -> tuple[list[Event], s
 class ReplayResult:
     trip: BreakerTripped | None
     tool_calls_in_file: int
-    format: str
     timed: bool
-    warnings: list[str] = field(default_factory=list)
 
 
 def replay(events: list[Event], breaker: Breaker, clock: ReplayClock | None = None) -> ReplayResult:
@@ -208,4 +237,4 @@ def replay(events: list[Event], breaker: Breaker, clock: ReplayClock | None = No
                 breaker.record_usage(cost=max(0.0, extra))
     except BreakerTripped as exc:
         trip = exc
-    return ReplayResult(trip, total, "", bool(clock and clock.seen_time))
+    return ReplayResult(trip, total, bool(clock and clock.seen_time))

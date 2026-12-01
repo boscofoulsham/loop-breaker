@@ -72,7 +72,7 @@ def _clear():
 
 
 def test_parallel_identical_tool_calls_in_one_message_are_stopped():
-    breaker = Breaker()
+    breaker = Breaker(loop_threshold=4)  # builder: default is now 5
     msgs = iter([msg(0, [("search", {"query": "paris"})] * 6)])
     app = build(msgs, [search])
     with pytest.raises(LoopDetected):
@@ -81,7 +81,7 @@ def test_parallel_identical_tool_calls_in_one_message_are_stopped():
 
 
 def test_async_tool_in_async_graph_is_stopped():
-    breaker = Breaker()
+    breaker = Breaker(loop_threshold=4)  # builder: default is now 5
     app = build((msg(i, [("asearch", {"query": "x"})]) for i in itertools.count()), [asearch])
 
     async def go():
@@ -136,7 +136,7 @@ def test_create_agent_from_langchain_is_stopped():
         def bind_tools(self, tools, **kw):
             return self
 
-    breaker = Breaker()
+    breaker = Breaker(loop_threshold=4)  # builder: default is now 5
     agent = agents.create_agent(ToolFake(messages=(msg(i, [("search", {"query": "x"})]) for i in itertools.count())), tools=[search])
     with pytest.raises(LoopDetected):
         agent.invoke({"messages": [("user", "q")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})

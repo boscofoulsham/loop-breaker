@@ -19,29 +19,29 @@ class FakeClock:
 # ----------------------------------------------------------------- repeats
 
 
-def test_fourth_identical_call_is_blocked_by_default():
+def test_fifth_identical_call_is_blocked_by_default():
     b = Breaker()
-    for _ in range(3):
+    for _ in range(4):
         b.step("search", {"query": "weather in Paris"})
     with pytest.raises(LoopDetected) as ei:
         b.step("search", {"query": "weather in Paris"})
     trip = ei.value
     assert trip.reason == "repeat"
-    assert trip.report.steps == 3
+    assert trip.report.steps == 4
     assert trip.report.blocked.tool == "search"
-    assert "search was called 4 times with the same arguments" in str(trip)
-    assert b.steps == 3
+    assert "search was called 5 times with the same arguments" in str(trip)
+    assert b.steps == 4
 
 
-def test_three_identical_calls_are_fine():
+def test_four_identical_calls_are_fine():
     b = Breaker()
-    for _ in range(3):
+    for _ in range(4):
         b.step("search", {"query": "x"})
     assert b.tripped is None
 
 
 def test_normalisation_treats_case_spacing_key_order_and_json_strings_as_same():
-    b = Breaker()
+    b = Breaker(loop_threshold=4)
     b.step("search", {"query": "Weather in Paris", "n": 5})
     b.step("search", {"n": 5, "query": "weather   in paris"})
     b.step("search", '{"query": "WEATHER IN PARIS", "n": 5}')
@@ -50,7 +50,7 @@ def test_normalisation_treats_case_spacing_key_order_and_json_strings_as_same():
 
 
 def test_near_identical_args_count_as_a_loop():
-    b = Breaker(similarity=0.85)
+    b = Breaker(similarity=0.85, loop_threshold=4)
     long = "find the quarterly revenue figures for ACME corporation in the 2025 annual report"
     b.step("search", {"query": long})
     b.step("search", {"query": long + "!"})
@@ -77,7 +77,7 @@ def test_pagination_with_long_shared_args_is_not_a_loop():
 
 
 def test_similarity_one_means_exact_only():
-    b = Breaker(similarity=1.0)
+    b = Breaker(similarity=1.0, loop_threshold=4)
     for suffix in ["", "!", "?", ".", ";", ","]:
         b.step("search", {"query": "weather in paris" + suffix})
     assert b.tripped is None
@@ -129,7 +129,7 @@ def test_exclude_tools_never_loops_but_counts_steps():
 
 
 def test_ignore_arg_keys_drops_noise_at_any_depth():
-    b = Breaker(ignore_arg_keys=["request_id"])
+    b = Breaker(ignore_arg_keys=["request_id"], loop_threshold=4)
     b.step("fetch", {"url": "https://x", "request_id": "a1", "meta": {"request_id": "q"}})
     b.step("fetch", {"url": "https://x", "request_id": "b2", "meta": {"request_id": "r"}})
     b.step("fetch", {"url": "https://x", "request_id": "c3", "meta": {"request_id": "s"}})
@@ -406,7 +406,7 @@ def test_find_trip_walks_cause_context_and_groups():
 
 
 def test_report_to_dict_is_json_and_str_is_readable():
-    b = Breaker(name="my-agent", price_per_mtok=(1, 1))
+    b = Breaker(name="my-agent", price_per_mtok=(1, 1), loop_threshold=4)
     b.record_usage(input_tokens=100, output_tokens=50)
     for _ in range(3):
         b.record_result("r", b.step("search", {"q": "x"}))
@@ -531,3 +531,147 @@ def test_parallel_steps_over_budget_stop_at_the_limit():
     assert b.steps == 50
     assert len(tripped) == 4
     assert all(t is tripped[0] for t in tripped)
+
+
+# ------------------------------------------------- results-aware repeats
+
+
+def test_polling_with_changing_results_is_not_a_loop():
+    b = Breaker()
+    for status in ["queued", "running", "running", "running", "done"]:
+        b.record_result({"status": status}, b.step("get_job_status", {"job_id": "j1"}))
+    assert b.tripped is None
+
+
+def test_same_call_with_the_same_result_is_a_loop():
+    b = Breaker()
+    with pytest.raises(LoopDetected) as ei:
+        for _ in range(10):
+            b.record_result({"status": "pending"}, b.step("get_job_status", {"job_id": "j1"}))
+    assert ei.value.report.steps == 4
+    assert "got the same result each time" in ei.value.report.message
+
+
+def test_without_results_repeats_are_judged_on_arguments_alone():
+    b = Breaker()
+    for _ in range(4):
+        b.step("get_job_status", {"job_id": "j1"})
+    with pytest.raises(LoopDetected) as ei:
+        b.step("get_job_status", {"job_id": "j1"})
+    assert "got the same result" not in ei.value.report.message
+
+
+# ------------------------------------------------ numbers and word swaps
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        [{"url": f"https://api.example.com/v1/items?page={p}&per_page=100"} for p in range(1, 9)],
+        [{"query": "open issues labelled bug in the payments service", "page": str(p)} for p in range(1, 9)],
+        [{"query": f"SELECT id, name FROM customers WHERE country = '{c}' ORDER BY id"} for c in ["FR", "DE", "ES", "IT", "NL", "BE"]],
+        [{"path": p} for p in ["src/Config.py", "src/config.py", "src/CONFIG.py", "src/config.PY", "src/Config.PY"]],
+    ],
+    ids=["url-page", "string-page", "sql-literal", "case-only-paths"],
+)
+def test_paging_literals_and_case_sensitive_paths_are_not_loops(calls):
+    b = Breaker(loop_threshold=3)
+    for args in calls:
+        b.step("tool", args)
+    assert b.tripped is None
+
+
+# ------------------------------------------- threshold pins (mutation guards)
+
+
+def _sim(a, c):
+    from loop_breaker.similarity import jaccard, loose, normalise, shingles
+
+    return jaccard(shingles(loose(normalise(a))), shingles(loose(normalise(c))))
+
+
+A = {"query": "quarterly revenue figures for the ACME corporation annual report"}
+B = {"query": "quarterly revenue figure for the ACME corp annual report"}
+
+
+def test_similarity_threshold_is_inclusive_and_exact():
+    s = _sim(A, B)
+    assert 0.5 < s < 0.95
+    b = Breaker(loop_threshold=2, similarity=s)
+    b.step("search", A)
+    with pytest.raises(LoopDetected):
+        b.step("search", B)
+    b = Breaker(loop_threshold=2, similarity=min(1.0, s + 0.01))
+    b.step("search", A)
+    b.step("search", B)
+    assert b.tripped is None
+
+
+def test_cost_exactly_at_the_limit_is_allowed():
+    b = Breaker(max_cost_usd=0.5)
+    b.record_usage(cost=0.25)
+    b.record_usage(cost=0.25)
+    assert b.tripped is None
+    with pytest.raises(BudgetExceeded):
+        b.record_usage(cost=0.0001)
+    b = Breaker(max_cost_usd=0.3)
+    b.record_usage(cost=0.1)
+    b.record_usage(cost=0.2)  # 0.30000000000000004 in floats
+    assert b.tripped is None
+
+
+# --------------------------------------------------------------- reuse
+
+
+def test_with_block_starts_a_new_run_and_fresh_copies_limits():
+    clock = FakeClock()
+    b = Breaker(max_seconds=60, max_steps=2, clock=clock)
+    with b:
+        b.step("t", 1)
+        b.step("t", 2)
+    clock.t += 3600
+    with b:
+        b.step("t", 3)
+        assert b.steps == 1 and b.elapsed == 0
+    f = b.fresh()
+    assert f is not b and f.max_steps == 2 and f.steps == 0 and f.limits() == b.limits()
+
+
+def test_new_run_only_resets_a_used_breaker():
+    b = Breaker()
+    b.new_run()
+    assert not b.used
+    b.step("t", 1)
+    b.new_run()
+    assert b.steps == 0
+
+
+# ---------------------------------------------------------------- guard
+
+
+def test_guard_applies_defaults_and_handles_async_callables():
+    b = Breaker(loop_threshold=2)
+
+    @b.guard
+    def search(q, limit=10):
+        return q
+
+    search("x")
+    with pytest.raises(LoopDetected):
+        search("x", limit=10)
+
+    b2 = Breaker(no_progress_steps=2)
+
+    class Tool:
+        __name__ = "tool"
+
+        async def __call__(self, q):
+            return f"result for {q}"
+
+    t = b2.guard(Tool())
+
+    async def main():
+        return [await t(q) for q in "abcd"]
+
+    assert asyncio.run(main())[0] == "result for a"
+    assert b2.report().recent[0].result == "result for a"

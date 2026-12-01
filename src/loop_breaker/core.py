@@ -1,11 +1,15 @@
 """The framework-independent breaker.
 
-Call ``breaker.step(tool_name, args)`` before every tool call and
+Call ``breaker.step(tool_name, args)`` before every tool call,
+``breaker.record_result(result, step)`` after it, and
 ``breaker.record_usage(...)`` after every model call. The breaker raises
 ``BudgetExceeded`` or ``LoopDetected`` as soon as a limit is crossed, and
 stays tripped: every later call to ``step``, ``record_usage`` or ``check``
 raises the same exception again, so a framework that swallows the first one
 still gets stopped at its next model or tool call.
+
+One Breaker tracks one run. ``with breaker:``, ``breaker.new_run()`` and the
+framework adapters reset it when a new run starts.
 """
 
 from __future__ import annotations
@@ -14,12 +18,23 @@ import functools
 import inspect
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, TypeVar
 
 from .report import Report, StepView
-from .similarity import canonical, dumps, fingerprint, jaccard, loose, normalise, numbers, preview, shingles
+from .similarity import (
+    dumps,
+    fingerprint,
+    jaccard,
+    loose,
+    no_word_swapped,
+    normalise,
+    numbers,
+    preview,
+    shingles,
+    words,
+)
 
 __all__ = [
     "Breaker",
@@ -36,6 +51,7 @@ _UNSET: Any = object()
 _SEEN_CAP = 100_000  # distinct call/result fingerprints remembered per run
 _RECENT_IN_REPORT = 10
 _TOP_REPEATS = 3
+_COST_EPSILON = 1e-9  # so 0.1 + 0.2 "exactly at" a 0.3 limit doesn't trip
 
 
 class BreakerTripped(Exception):
@@ -68,6 +84,8 @@ def find_trip(exc: BaseException | None) -> BreakerTripped | None:
     Some frameworks wrap exceptions raised from hooks (the OpenAI Agents SDK
     raises ``UserError`` from ours, CrewAI needs ``HookAborted``). This walks
     ``__cause__``, ``__context__`` and exception groups to find the original.
+    Because it follows ``__context__``, an error raised while handling an
+    earlier trip is also traced back to that trip.
     """
     seen: set[int] = set()
     stack = [exc]
@@ -78,8 +96,8 @@ def find_trip(exc: BaseException | None) -> BreakerTripped | None:
         seen.add(id(e))
         if isinstance(e, BreakerTripped):
             return e
-        stack.append(e.__cause__)
         stack.append(e.__context__)
+        stack.append(e.__cause__)  # popped first: the explicit cause wins
         stack.extend(getattr(e, "exceptions", ()) or ())
     return None
 
@@ -92,14 +110,15 @@ class Step:
     tool: str
     args: Any
     at_seconds: float
-    _canonical: str = field(repr=False)
     _loose: str = field(repr=False)
     _fp: str = field(repr=False)
     _numbers: str = field(repr=False, default="[]")
+    _words: Counter = field(repr=False, default_factory=Counter)
     _novel_call: bool = field(repr=False, default=True)
     _excluded: bool = field(repr=False, default=False)
     _shingles: frozenset[str] | None = field(repr=False, default=None)
     result: Any = field(repr=False, default=_UNSET)
+    _result_fp: str | None = field(repr=False, default=None)
     _result_novel: bool | None = field(repr=False, default=None)
     _finalized: bool = field(repr=False, default=False)
     blocked: bool = False
@@ -135,30 +154,33 @@ class Breaker:
     """Stops a runaway agent.
 
     Every limit is optional. With no arguments the breaker only does repeat
-    detection: the 4th near-identical call to the same tool within 20 steps
-    is blocked.
+    detection: the 5th near-identical call to the same tool within 20 steps
+    is blocked, unless the earlier calls got different results (a poll whose
+    answer is still changing is not a loop).
 
     Args:
         max_steps: tool calls allowed. The next one raises ``BudgetExceeded``.
-        max_seconds: wall time allowed, counted from the first event (or from
-            ``start()`` / entering ``with breaker:``). Checked at every event,
-            so a single call that hangs is not interrupted.
+        max_seconds: wall time allowed for the run, counted from its first
+            event (or from ``start()`` / entering ``with breaker:``). Checked
+            at every event, so a single call that hangs is not interrupted.
         max_cost_usd: spend allowed, from costs you report or ``price_per_mtok``.
         max_tokens: input + output tokens allowed.
         loop_window: how many recent tool calls are compared.
         loop_threshold: near-identical calls to one tool, within the window,
             that count as a loop. The call that reaches it is blocked.
-            ``None`` turns repeat detection off.
+            ``None`` turns repeat detection off. When results are recorded,
+            the earlier calls only count if they all returned the same result.
         similarity: 0-1. How alike two calls' arguments must be to count as
-            the same call (character-trigram Jaccard on normalised args).
-            Calls whose numbers differ (page=2 vs page=3) never match.
-            ``1.0`` means exact matches only.
+            the same call (character-trigram Jaccard on loosened args). Calls
+            whose numbers differ (page=2 vs page=3, also inside strings) or
+            where a word was swapped for another never match. ``1.0`` means
+            exact matches only.
         no_progress_steps: stop after this many steps in a row that made no
             progress. A step makes progress if its result has not been seen
             before in this run (or, when no results are recorded, if its call
             has not been seen before). ``breaker.progress()`` resets the count.
-        exclude_tools: tool names that are never treated as loops (polling,
-            ``sleep``, ``wait``...). They still count towards ``max_steps``.
+        exclude_tools: tool names that are never treated as loops (``sleep``,
+            ``wait``...). They still count towards ``max_steps``.
         ignore_arg_keys: argument keys to drop before comparing calls, at
             any depth (request ids, timestamps).
         price_per_mtok: ``(input_usd, output_usd)`` per million tokens, used
@@ -174,7 +196,7 @@ class Breaker:
         max_cost_usd: float | None = None,
         max_tokens: int | None = None,
         loop_window: int = 20,
-        loop_threshold: int | None = 4,
+        loop_threshold: int | None = 5,
         similarity: float = 0.85,
         *,
         no_progress_steps: int | None = None,
@@ -224,7 +246,26 @@ class Breaker:
         self.name = name
         self._clock = clock
         self._lock = threading.RLock()
+        self._depth = 0
         self.reset()
+
+    def fresh(self) -> "Breaker":
+        """A new, untouched Breaker with the same limits (and clock)."""
+        return Breaker(
+            max_steps=self.max_steps,
+            max_seconds=self.max_seconds,
+            max_cost_usd=self.max_cost_usd,
+            max_tokens=self.max_tokens,
+            loop_window=self.loop_window,
+            loop_threshold=self.loop_threshold,
+            similarity=self.similarity,
+            no_progress_steps=self.no_progress_steps,
+            exclude_tools=self.exclude_tools,
+            ignore_arg_keys=self.ignore_arg_keys,
+            price_per_mtok=self.price_per_mtok,
+            name=self.name,
+            clock=self._clock,
+        )
 
     # ------------------------------------------------------------------ state
 
@@ -243,8 +284,21 @@ class Breaker:
             self._blocked: Step | None = None
             self._seen_calls: set[str] = set()
             self._seen_results: set[str] = set()
-            self._counts: dict[str, list[Any]] = {}  # fp -> [count, tool, args preview]
+            self._counts: dict[str, list[Any]] = {}  # fp -> [count, first Step]
             self._stale = 0
+
+    @property
+    def used(self) -> bool:
+        """True once anything has happened since the last reset."""
+        return self.started_at is not None
+
+    def new_run(self) -> "Breaker":
+        """Start a new run: reset counters, history and the clock if the
+        breaker has been used. Adapters call this when a run starts."""
+        with self._lock:
+            if self.used:
+                self.reset()
+        return self
 
     def start(self) -> "Breaker":
         """Start the wall clock now (otherwise it starts at the first event)."""
@@ -260,9 +314,16 @@ class Breaker:
         return max(0.0, self._clock() - self.started_at)
 
     def __enter__(self) -> "Breaker":
-        return self.start()
+        """``with breaker:`` is one run: entering it resets a used breaker."""
+        with self._lock:
+            if self._depth == 0:
+                self.new_run()
+            self._depth += 1
+            return self.start()
 
     def __exit__(self, *exc: Any) -> None:
+        with self._lock:
+            self._depth = max(0, self._depth - 1)
         return None
 
     def limits(self) -> dict[str, Any]:
@@ -303,7 +364,7 @@ class Breaker:
             cost_usd=round(self.cost_usd, 6) if self.cost_known else None,
             blocked=self._blocked.view() if self._blocked is not None else None,
             recent=[s.view() for s in recent],
-            top_repeats=[(int(c), t, a) for c, t, a in top],
+            top_repeats=[(int(c), s.tool, preview(s.args, 70)) for c, s in top],
             limits=self.limits(),
         )
 
@@ -338,7 +399,11 @@ class Breaker:
                 self.max_tokens,
                 self.tokens,
             )
-        if self.max_cost_usd is not None and self.cost_known and self.cost_usd > self.max_cost_usd:
+        if (
+            self.max_cost_usd is not None
+            and self.cost_known
+            and self.cost_usd > self.max_cost_usd + _COST_EPSILON
+        ):
             return (
                 "cost",
                 f"spent ${self.cost_usd:.4f}, over max_cost_usd=${self.max_cost_usd:g}",
@@ -426,27 +491,32 @@ class Breaker:
 
         Raises ``BudgetExceeded`` or ``LoopDetected`` instead of returning if
         the call should not run. ``tokens`` / ``cost`` are a shortcut for
-        ``record_usage`` when you track usage per step.
+        ``record_usage`` when you track usage per step. Pass the returned
+        Step to ``record_result`` once the tool has answered.
         """
         tool = str(tool_name)
+        # Normalising can be slow for big arguments; do it outside the lock.
+        norm = normalise(args, self.ignore_arg_keys)
+        canon = dumps(norm)
+        loose_text = loose(norm)
+        nums = numbers(norm)
+        wds = words(loose_text)
+        fp = fingerprint(tool, canon)
         with self._lock:
             if self.tripped is not None:
                 raise self.tripped
             self._ensure_started()
             self._finalize_last()
 
-            norm = normalise(args, self.ignore_arg_keys)
-            canon = dumps(norm)
-            fp = fingerprint(tool, canon)
             current = Step(
                 index=self.steps + 1,
                 tool=tool,
                 args=args,
                 at_seconds=self.elapsed,
-                _canonical=canon,
-                _loose=loose(norm),
+                _loose=loose_text,
                 _fp=fp,
-                _numbers=numbers(norm),
+                _numbers=nums,
+                _words=wds,
                 _novel_call=fp not in self._seen_calls,
                 _excluded=tool in self.exclude_tools,
             )
@@ -471,18 +541,18 @@ class Breaker:
         entry = self._counts.get(step._fp)
         if entry is None:
             if len(self._counts) < _SEEN_CAP:
-                self._counts[step._fp] = [1, step.tool, preview(step.args, 70)]
+                self._counts[step._fp] = [1, step]
         else:
             entry[0] += 1
 
     def _check_step(self, current: Step) -> None:
-        call = f"{current.tool} {preview(current.args, 60)}"
         if self.max_steps is not None and self.steps >= self.max_steps:
             self._block(current)
             raise self._trip(
                 BudgetExceeded,
                 "steps",
-                f"hit max_steps={self.max_steps}; step {current.index} ({call}) was not run",
+                f"hit max_steps={self.max_steps}; step {current.index} "
+                f"({current.tool} {preview(current.args, 60)}) was not run",
                 self.max_steps,
                 self.steps,
             )
@@ -493,15 +563,19 @@ class Breaker:
 
         if self.loop_threshold is not None and not current._excluded:
             matches = self._similar_recent(current)
-            if len(matches) + 1 >= self.loop_threshold:
+            results = {m._result_fp for m in matches if m._result_fp is not None}
+            # A result that changed between the matching calls means the tool
+            # is still telling the agent something new (polling a job, say).
+            if len(results) <= 1 and len(matches) + 1 >= self.loop_threshold:
                 span = current.index - matches[0].index + 1
                 self._block(current)
                 kind = "the same" if all(m._fp == current._fp for m in matches) else "near-identical"
+                got = " and got the same result each time" if results else ""
                 raise self._trip(
                     LoopDetected,
                     "repeat",
                     f"{current.tool} was called {len(matches) + 1} times with {kind} arguments "
-                    f"in the last {span} steps",
+                    f"in the last {span} steps{got}",
                     self.loop_threshold,
                     len(matches) + 1,
                 )
@@ -516,40 +590,44 @@ class Breaker:
                 self._stale,
             )
 
+    def _near_identical(self, a: Step, b: Step) -> bool:
+        if a._fp == b._fp:
+            return True
+        if self.similarity >= 1.0 or a._numbers != b._numbers:
+            return False
+        if a._loose != b._loose and jaccard(a.shingle_set(), b.shingle_set()) < self.similarity:
+            return False
+        return no_word_swapped(a._words, b._words)
+
     def _similar_recent(self, current: Step) -> list[Step]:
         window = list(self._history)[-(self.loop_window - 1) :] if self.loop_window > 1 else []
-        out: list[Step] = []
-        cur_sh: frozenset[str] | None = None
-        for s in window:
-            if s.tool != current.tool or s._excluded:
-                continue
-            if s._fp == current._fp:
-                out.append(s)
-                continue
-            if self.similarity >= 1.0 or s._numbers != current._numbers:
-                continue
-            if cur_sh is None:
-                cur_sh = current.shingle_set()
-            if jaccard(cur_sh, s.shingle_set()) >= self.similarity:
-                out.append(s)
-        return out
+        return [
+            s
+            for s in window
+            if s.tool == current.tool and not s._excluded and self._near_identical(s, current)
+        ]
 
     # -------------------------------------------------------------- progress
 
     def record_result(self, result: Any, step: Step | None = None) -> None:
         """Attach a tool's result to its step (default: the latest step).
 
-        Results drive ``no_progress_steps`` and show up in the report. Never
-        raises.
+        Results make repeat detection smarter (calls whose results keep
+        changing are not a loop), drive ``no_progress_steps`` and show up in
+        the report. Never raises.
         """
+        try:
+            rfp = fingerprint("\x00result", dumps(normalise(result)))
+        except Exception:  # pragma: no cover - normalise is defensive already
+            rfp = None
         with self._lock:
             target = step if step is not None else (self._history[-1] if self._history else None)
             if target is None or target.blocked or target.result is not _UNSET:
                 return
             target.result = result
-            rfp = fingerprint("\x00result", canonical(result))
-            target._result_novel = rfp not in self._seen_results
-            if len(self._seen_results) < _SEEN_CAP:
+            target._result_fp = rfp
+            target._result_novel = rfp is None or rfp not in self._seen_results
+            if rfp is not None and len(self._seen_results) < _SEEN_CAP:
                 self._seen_results.add(rfp)
 
     def progress(self) -> None:
@@ -582,7 +660,7 @@ class Breaker:
         """
 
         def decorate(f: F) -> F:
-            tool = name or getattr(f, "__name__", "tool")
+            tool = name or getattr(f, "__name__", None) or type(f).__name__
             try:
                 sig: inspect.Signature | None = inspect.signature(f)
             except (TypeError, ValueError):
@@ -591,12 +669,17 @@ class Breaker:
             def call_args(a: tuple[Any, ...], kw: dict[str, Any]) -> Any:
                 if sig is not None:
                     try:
-                        return dict(sig.bind_partial(*a, **kw).arguments)
+                        bound = sig.bind(*a, **kw)
+                        bound.apply_defaults()
+                        return dict(bound.arguments)
                     except TypeError:
                         pass
                 return {"args": list(a), "kwargs": kw}
 
-            if inspect.iscoroutinefunction(f):
+            is_async = inspect.iscoroutinefunction(f) or inspect.iscoroutinefunction(
+                getattr(f, "__call__", None)
+            )
+            if is_async:
 
                 @functools.wraps(f)
                 async def async_wrapper(*a: Any, **kw: Any) -> Any:
@@ -611,6 +694,14 @@ class Breaker:
             def wrapper(*a: Any, **kw: Any) -> Any:
                 s = self.step(tool, call_args(a, kw))
                 result = f(*a, **kw)
+                if inspect.isawaitable(result):
+                    # an async callable we couldn't spot up front
+                    async def finish() -> Any:
+                        value = await result
+                        self.record_result(value, s)
+                        return value
+
+                    return finish()
                 self.record_result(result, s)
                 return result
 
