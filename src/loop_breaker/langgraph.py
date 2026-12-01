@@ -14,11 +14,16 @@ API this relies on (checked against langchain-core 1.8.5 / langgraph 1.2.24):
   on_tool_end, on_tool_error, on_chat_model_start, on_llm_start, on_llm_end
   https://reference.langchain.com/python/langchain-core/callbacks/base/BaseCallbackHandler
 - ``raise_error = True`` makes the callback manager re-raise our exception
-  instead of logging it (langchain_core/callbacks/manager.py, handle_event).
-- Token counts come from AIMessage.usage_metadata (input_tokens / output_tokens)
-  https://reference.langchain.com/python/langchain-core/messages/ai/UsageMetadata
-- Passing callbacks through ``config={"callbacks": [...]}``
-  https://docs.langchain.com/oss/python/langgraph/errors/GRAPH_RECURSION_LIMIT (config usage)
+  instead of logging it.
+  https://reference.langchain.com/python/langchain-core/callbacks/base/BaseCallbackHandler/raise_error
+  (the behaviour itself is only documented in the source:
+  langchain_core/callbacks/manager.py, handle_event)
+- Token counts come from AIMessage.usage_metadata (input_tokens / output_tokens),
+  read from the installed source (langchain_core/messages/ai.py); older
+  integrations put OpenAI-style counts in llm_output["token_usage"].
+- Callbacks go in ``config={"callbacks": [...]}``, the same config dict that
+  carries ``recursion_limit``:
+  https://docs.langchain.com/oss/python/langgraph/errors/GRAPH_RECURSION_LIMIT
 
 ToolNode re-raises errors that aren't tool-invocation errors by default, so
 the breaker's exception reaches your code. If you set

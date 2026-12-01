@@ -77,7 +77,11 @@ class Report:
         else:
             head = f"loop-breaker stopped [{self.name}]: {self.message}"
         lines = [head, f"  usage    {self.usage_line()}"]
-        set_limits = ", ".join(f"{k}={v}" for k, v in self.limits.items() if v is not None)
+        set_limits = ", ".join(
+            f"{k}={v:g}" if isinstance(v, float) else f"{k}={v}"
+            for k, v in self.limits.items()
+            if v is not None
+        )
         if set_limits:
             lines.append(f"  limits   {set_limits}")
         if self.blocked is not None:
