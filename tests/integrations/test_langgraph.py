@@ -1,0 +1,120 @@
+"""LangGraph adapter against the real langgraph + langchain-core packages.
+
+The model is a stub chat model; nothing talks to an API.
+"""
+
+import asyncio
+import itertools
+
+import pytest
+
+pytest.importorskip("langgraph")
+pytest.importorskip("langchain_core")
+
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel  # noqa: E402
+from langchain_core.messages import AIMessage  # noqa: E402
+from langchain_core.tools import tool  # noqa: E402
+from langgraph.graph import START, MessagesState, StateGraph  # noqa: E402
+from langgraph.prebuilt import ToolNode, tools_condition  # noqa: E402
+
+from loop_breaker import Breaker, BudgetExceeded, LoopDetected  # noqa: E402
+from loop_breaker.langgraph import LoopBreakerCallback  # noqa: E402
+
+TOOL_RUNS = []
+
+
+@tool
+def search(query: str) -> str:
+    """Search the web."""
+    TOOL_RUNS.append(query)
+    return "no results"
+
+
+def tool_call(i, query):
+    return AIMessage(
+        content="",
+        tool_calls=[{"name": "search", "args": {"query": query}, "id": f"call_{i}"}],
+        usage_metadata={"input_tokens": 100, "output_tokens": 10, "total_tokens": 110},
+    )
+
+
+def looping_messages():
+    for i in itertools.count():
+        yield tool_call(i, "weather in Paris")
+
+
+def finishing_messages():
+    yield tool_call(0, "weather in Paris")
+    yield tool_call(1, "weather in Lyon")
+    yield AIMessage(content="Sunny in both.", usage_metadata={"input_tokens": 100, "output_tokens": 5, "total_tokens": 105})
+
+
+def build_graph(messages, handle_tool_errors=None):
+    model = GenericFakeChatModel(messages=messages)
+
+    def agent(state):
+        return {"messages": [model.invoke(state["messages"])]}
+
+    tools = ToolNode([search]) if handle_tool_errors is None else ToolNode([search], handle_tool_errors=handle_tool_errors)
+    g = StateGraph(MessagesState)
+    g.add_node("agent", agent)
+    g.add_node("tools", tools)
+    g.add_edge(START, "agent")
+    g.add_conditional_edges("agent", tools_condition)
+    g.add_edge("tools", "agent")
+    return g.compile()
+
+
+@pytest.fixture(autouse=True)
+def _clear():
+    TOOL_RUNS.clear()
+
+
+def test_looping_graph_is_stopped():
+    breaker = Breaker()
+    app = build_graph(looping_messages())
+    with pytest.raises(LoopDetected) as ei:
+        app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
+    r = ei.value.report
+    assert r.steps == 3 and r.blocked.tool == "search"
+    assert TOOL_RUNS == ["weather in Paris"] * 3  # the 4th call never ran
+    assert r.input_tokens == 400 and r.output_tokens == 40  # 4 model calls
+    assert r.recent[0].result == "no results"
+
+
+def test_looping_graph_is_stopped_async():
+    breaker = Breaker(loop_threshold=3)
+    app = build_graph(looping_messages())
+
+    async def run():
+        await app.ainvoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
+
+    with pytest.raises(LoopDetected):
+        asyncio.run(run())
+    assert len(TOOL_RUNS) == 2
+
+
+def test_token_budget():
+    breaker = Breaker(max_tokens=300, loop_threshold=None)
+    app = build_graph(looping_messages())
+    with pytest.raises(BudgetExceeded) as ei:
+        app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
+    assert ei.value.reason == "tokens" and ei.value.report.tokens == 330
+
+
+def test_finishing_graph_is_untouched():
+    breaker = Breaker(max_steps=10)
+    app = build_graph(finishing_messages())
+    out = app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
+    assert out["messages"][-1].content == "Sunny in both."
+    assert breaker.tripped is None and breaker.steps == 2
+
+
+def test_still_stops_when_toolnode_swallows_errors():
+    # handle_tool_errors=True turns every tool exception into a ToolMessage.
+    # The breaker stays tripped, so the next model call raises.
+    breaker = Breaker(loop_threshold=3)
+    app = build_graph(looping_messages(), handle_tool_errors=True)
+    with pytest.raises(LoopDetected):
+        app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
+    assert len(TOOL_RUNS) == 2

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, TypeVar
 
 from .report import Report, StepView
-from .similarity import canonical, dumps, fingerprint, jaccard, normalise, numbers, preview, shingles
+from .similarity import canonical, dumps, fingerprint, jaccard, loose, normalise, numbers, preview, shingles
 
 __all__ = [
     "Breaker",
@@ -93,6 +93,7 @@ class Step:
     args: Any
     at_seconds: float
     _canonical: str = field(repr=False)
+    _loose: str = field(repr=False)
     _fp: str = field(repr=False)
     _numbers: str = field(repr=False, default="[]")
     _novel_call: bool = field(repr=False, default=True)
@@ -105,7 +106,7 @@ class Step:
 
     def shingle_set(self) -> frozenset[str]:
         if self._shingles is None:
-            self._shingles = shingles(self._canonical)
+            self._shingles = shingles(self._loose)
         return self._shingles
 
     def view(self) -> StepView:
@@ -443,6 +444,7 @@ class Breaker:
                 args=args,
                 at_seconds=self.elapsed,
                 _canonical=canon,
+                _loose=loose(norm),
                 _fp=fp,
                 _numbers=numbers(norm),
                 _novel_call=fp not in self._seen_calls,

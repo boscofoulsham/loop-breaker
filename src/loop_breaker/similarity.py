@@ -90,6 +90,26 @@ def canonical(value: Any, ignore_keys: Iterable[str] = ()) -> str:
     return dumps(normalise(value, ignore_keys))
 
 
+_PUNCT = re.compile(r"[^\w\s]+")
+
+
+def loose(norm: Any) -> str:
+    """Text used for the similarity measure: like ``dumps`` but with
+    punctuation inside string values turned into spaces, so "paris, france"
+    and "paris france?" compare as equal. Exact matching still uses ``dumps``."""
+
+    def walk(v: Any) -> Any:
+        if isinstance(v, str):
+            return _WS.sub(" ", _PUNCT.sub(" ", v)).strip()
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return v
+
+    return dumps(walk(norm))
+
+
 def numbers(norm: Any) -> str:
     """Every number and boolean in a normalised value, with its path.
 

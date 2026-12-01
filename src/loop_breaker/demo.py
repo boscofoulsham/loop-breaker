@@ -16,8 +16,8 @@ QUERIES = [
     "Paris weather forecast",
     "Weather in Paris",
     "paris weather today",
+    "weather in Paris?",
     "weather in  paris",
-    "weather in Paris ",
 ]
 
 

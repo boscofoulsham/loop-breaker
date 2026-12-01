@@ -1,0 +1,533 @@
+import asyncio
+import json
+import sys
+import threading
+
+import pytest
+
+from loop_breaker import Breaker, BreakerTripped, BudgetExceeded, LoopDetected, find_trip
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+# ----------------------------------------------------------------- repeats
+
+
+def test_fourth_identical_call_is_blocked_by_default():
+    b = Breaker()
+    for _ in range(3):
+        b.step("search", {"query": "weather in Paris"})
+    with pytest.raises(LoopDetected) as ei:
+        b.step("search", {"query": "weather in Paris"})
+    trip = ei.value
+    assert trip.reason == "repeat"
+    assert trip.report.steps == 3
+    assert trip.report.blocked.tool == "search"
+    assert "search was called 4 times with the same arguments" in str(trip)
+    assert b.steps == 3
+
+
+def test_three_identical_calls_are_fine():
+    b = Breaker()
+    for _ in range(3):
+        b.step("search", {"query": "x"})
+    assert b.tripped is None
+
+
+def test_normalisation_treats_case_spacing_key_order_and_json_strings_as_same():
+    b = Breaker()
+    b.step("search", {"query": "Weather in Paris", "n": 5})
+    b.step("search", {"n": 5, "query": "weather   in paris"})
+    b.step("search", '{"query": "WEATHER IN PARIS", "n": 5}')
+    with pytest.raises(LoopDetected):
+        b.step("search", {"query": " weather in Paris ", "n": 5})
+
+
+def test_near_identical_args_count_as_a_loop():
+    b = Breaker(similarity=0.85)
+    long = "find the quarterly revenue figures for ACME corporation in the 2025 annual report"
+    b.step("search", {"query": long})
+    b.step("search", {"query": long + "!"})
+    b.step("search", {"query": long.replace("figures", "figure")})
+    with pytest.raises(LoopDetected) as ei:
+        b.step("search", {"query": long + "?"})
+    assert "near-identical" in ei.value.report.message
+
+
+def test_different_queries_are_not_a_loop():
+    b = Breaker()
+    for q in ["weather in Paris", "flights to Lyon", "hotels near Louvre", "museum hours", "metro map", "Paris restaurants"]:
+        b.step("search", {"query": q})
+    assert b.tripped is None
+
+
+def test_pagination_with_long_shared_args_is_not_a_loop():
+    b = Breaker(similarity=0.5)
+    path = "src/application/services/billing/invoices/very_long_module_name_for_testing.py"
+    for page in range(30):
+        b.step("read_file", {"path": path, "offset": page * 200, "limit": 200})
+    assert b.tripped is None
+    assert b.steps == 30
+
+
+def test_similarity_one_means_exact_only():
+    b = Breaker(similarity=1.0)
+    for suffix in ["", "!", "?", ".", ";", ","]:
+        b.step("search", {"query": "weather in paris" + suffix})
+    assert b.tripped is None
+    b.step("search", {"query": "weather in paris"})
+    b.step("search", {"query": "weather in paris"})
+    with pytest.raises(LoopDetected):
+        b.step("search", {"query": "weather in paris"})
+
+
+def test_loop_threshold_none_turns_repeat_detection_off():
+    b = Breaker(loop_threshold=None)
+    for _ in range(50):
+        b.step("poll", {})
+    assert b.steps == 50
+
+
+def test_repeats_outside_the_window_do_not_count():
+    b = Breaker(loop_window=5, loop_threshold=3)
+    for i in range(30):
+        b.step("search", {"query": "same"}) if i % 4 == 0 else b.step("other", {"i": i})
+    assert b.tripped is None
+
+
+def test_same_args_on_different_tools_do_not_add_up():
+    b = Breaker(loop_threshold=3)
+    b.step("a", {"x": 1})
+    b.step("b", {"x": 1})
+    b.step("c", {"x": 1})
+    b.step("a", {"x": 1})
+    assert b.tripped is None
+
+
+def test_alternating_cycle_is_caught():
+    b = Breaker(loop_threshold=3)
+    with pytest.raises(LoopDetected) as ei:
+        for _ in range(10):
+            b.step("read", {"path": "a.py"})
+            b.step("write", {"path": "a.py", "text": "x = 1"})
+    assert ei.value.report.blocked.tool == "read"
+    assert b.steps == 4
+
+
+def test_exclude_tools_never_loops_but_counts_steps():
+    b = Breaker(exclude_tools=["wait"], max_steps=10)
+    for _ in range(10):
+        b.step("wait", {"seconds": 5})
+    with pytest.raises(BudgetExceeded):
+        b.step("wait", {"seconds": 5})
+
+
+def test_ignore_arg_keys_drops_noise_at_any_depth():
+    b = Breaker(ignore_arg_keys=["request_id"])
+    b.step("fetch", {"url": "https://x", "request_id": "a1", "meta": {"request_id": "q"}})
+    b.step("fetch", {"url": "https://x", "request_id": "b2", "meta": {"request_id": "r"}})
+    b.step("fetch", {"url": "https://x", "request_id": "c3", "meta": {"request_id": "s"}})
+    with pytest.raises(LoopDetected):
+        b.step("fetch", {"url": "https://x", "request_id": "d4", "meta": {"request_id": "t"}})
+
+
+def test_without_ignore_keys_changing_ids_hide_the_loop():
+    b = Breaker(similarity=1.0)
+    for i in range(6):
+        b.step("fetch", {"url": "https://x", "request_id": f"id-{i}"})
+    assert b.tripped is None
+
+
+# ------------------------------------------------------------------ budgets
+
+
+def test_max_steps_allows_exactly_n():
+    b = Breaker(max_steps=3)
+    for i in range(3):
+        b.step("t", {"i": i})
+    with pytest.raises(BudgetExceeded) as ei:
+        b.step("t", {"i": 3})
+    r = ei.value.report
+    assert ei.value.reason == "steps"
+    assert r.steps == 3 and r.limit == 3
+    assert r.blocked.index == 4
+    assert "max_steps=3" in str(ei.value)
+
+
+def test_max_seconds_uses_clock_and_trips_on_next_event():
+    clock = FakeClock()
+    b = Breaker(max_seconds=30, clock=clock)
+    b.step("t", {"i": 1})
+    clock.t += 29.9
+    b.check()
+    b.step("t", {"i": 2})
+    clock.t += 0.2
+    with pytest.raises(BudgetExceeded) as ei:
+        b.check()
+    assert ei.value.reason == "time"
+    assert ei.value.report.value == pytest.approx(30.1)
+
+
+def test_max_seconds_blocks_a_step():
+    clock = FakeClock()
+    b = Breaker(max_seconds=1, clock=clock)
+    b.start()
+    clock.t += 5
+    with pytest.raises(BudgetExceeded) as ei:
+        b.step("t", {})
+    assert ei.value.report.blocked.tool == "t"
+    assert ei.value.report.steps == 0
+
+
+def test_clock_starts_at_first_event_not_construction():
+    clock = FakeClock()
+    b = Breaker(max_seconds=10, clock=clock)
+    clock.t += 1000
+    b.step("t", {})
+    clock.t += 5
+    b.check()
+    assert b.elapsed == pytest.approx(5)
+
+
+def test_with_block_starts_the_clock():
+    clock = FakeClock()
+    b = Breaker(max_seconds=10, clock=clock)
+    with b:
+        clock.t += 11
+        with pytest.raises(BudgetExceeded):
+            b.step("t", {})
+
+
+def test_max_tokens():
+    b = Breaker(max_tokens=1000)
+    b.record_usage(input_tokens=600, output_tokens=400)  # exactly at the limit
+    assert b.tokens == 1000
+    with pytest.raises(BudgetExceeded) as ei:
+        b.record_usage(input_tokens=1, output_tokens=0)
+    assert ei.value.reason == "tokens"
+    assert ei.value.report.tokens == 1001
+    assert ei.value.report.input_tokens == 601
+
+
+def test_total_tokens_only():
+    b = Breaker(max_tokens=100)
+    b.record_usage(tokens=60)
+    with pytest.raises(BudgetExceeded):
+        b.record_usage(tokens=60)
+
+
+def test_cost_from_explicit_values():
+    b = Breaker(max_cost_usd=1.0)
+    b.record_usage(cost=0.6)
+    with pytest.raises(BudgetExceeded) as ei:
+        b.record_usage(cost=0.5)
+    assert ei.value.reason == "cost"
+    assert ei.value.report.cost_usd == pytest.approx(1.1)
+
+
+def test_cost_from_price_per_mtok():
+    b = Breaker(max_cost_usd=0.01, price_per_mtok=(3.0, 15.0))
+    b.record_usage(input_tokens=1000, output_tokens=100)  # 0.003 + 0.0015
+    assert b.cost_usd == pytest.approx(0.0045)
+    with pytest.raises(BudgetExceeded):
+        b.record_usage(input_tokens=1000, output_tokens=200)  # +0.006
+
+
+def test_cost_unknown_never_trips_and_report_says_so():
+    b = Breaker(max_cost_usd=0.01)
+    b.record_usage(input_tokens=10**7, output_tokens=10**6)
+    assert b.tripped is None
+    assert b.report().cost_usd is None
+    assert "cost unknown" in str(b.report())
+
+
+def test_step_can_carry_usage():
+    b = Breaker(max_tokens=100)
+    b.step("t", {"i": 1}, tokens=60)
+    with pytest.raises(BudgetExceeded) as ei:
+        b.step("t", {"i": 2}, tokens=60)
+    assert ei.value.report.blocked.index == 2
+
+
+# ------------------------------------------------------------ sticky trips
+
+
+def test_trip_is_sticky_until_reset():
+    b = Breaker(max_steps=1)
+    b.step("t", {})
+    with pytest.raises(BudgetExceeded) as first:
+        b.step("t", {"x": 1})
+    for call in (lambda: b.step("other", {}), b.check, lambda: b.record_usage(tokens=1)):
+        with pytest.raises(BudgetExceeded) as again:
+            call()
+        assert again.value is first.value
+    assert b.report() is first.value.report
+    b.reset()
+    assert b.tripped is None and b.steps == 0
+    b.step("t", {})
+
+
+def test_report_is_frozen_at_trip_time():
+    b = Breaker(max_steps=1)
+    b.step("t", {})
+    with pytest.raises(BudgetExceeded) as ei:
+        b.step("t", {"x": 1})
+    with pytest.raises(BudgetExceeded):
+        b.record_usage(tokens=500)
+    assert ei.value.report.tokens == 0
+
+
+# ------------------------------------------------------------- no progress
+
+
+def test_no_progress_trips_when_results_stop_changing():
+    b = Breaker(no_progress_steps=3, loop_threshold=None)
+    s = b.step("search", {"q": "a"})
+    b.record_result("nothing found", s)  # new result: progress
+    for q in ["b", "c", "d"]:
+        b.record_result("nothing found", b.step("search", {"q": q}))
+    with pytest.raises(LoopDetected) as ei:
+        b.step("search", {"q": "e"})
+    assert ei.value.reason == "no_progress"
+    assert "3 steps in a row made no progress" in str(ei.value)
+
+
+def test_new_results_count_as_progress():
+    b = Breaker(no_progress_steps=2, loop_threshold=None)
+    for i in range(20):
+        b.record_result(f"page {i} content", b.step("read", {"page": i}))
+    assert b.tripped is None
+
+
+def test_without_results_new_calls_count_as_progress():
+    b = Breaker(no_progress_steps=2, loop_threshold=None)
+    for i in range(20):
+        b.step("t", {"i": i})
+    assert b.tripped is None
+    b.step("t", {"i": 1})
+    b.step("t", {"i": 2})
+    with pytest.raises(LoopDetected):
+        b.step("t", {"i": 3})
+
+
+def test_progress_call_resets_the_count():
+    b = Breaker(no_progress_steps=2, loop_threshold=None)
+    b.record_result("same", b.step("t", {"i": 0}))
+    for i in range(1, 10):
+        b.record_result("same", b.step("t", {"i": i}))
+        b.progress()
+    assert b.tripped is None
+
+
+def test_record_result_never_raises():
+    b = Breaker(max_steps=1)
+    b.record_result("before any step")
+    b.step("t", {})
+    with pytest.raises(BudgetExceeded):
+        b.step("t", {"x": 1})
+    b.record_result("after the trip")
+    b.record_result(object())
+
+
+# -------------------------------------------------------------------- guard
+
+
+def test_guard_decorator_records_named_args_and_results():
+    b = Breaker(loop_threshold=2)
+
+    @b.guard
+    def search(query, limit=10):
+        return f"results for {query}"
+
+    assert search("cats") == "results for cats"
+    with pytest.raises(LoopDetected):
+        search(query="cats")
+    assert b.report().recent[0].result == "results for cats"
+
+
+def test_guard_decorator_async_and_custom_name():
+    b = Breaker(max_steps=2)
+
+    @b.guard(name="fetch_page")
+    async def fetch(url):
+        return "ok"
+
+    async def run():
+        await fetch("a")
+        await fetch("b")
+        await fetch("c")
+
+    with pytest.raises(BudgetExceeded) as ei:
+        asyncio.run(run())
+    assert ei.value.report.blocked.tool == "fetch_page"
+
+
+def test_guard_does_not_run_the_blocked_function():
+    b = Breaker(max_steps=1)
+    calls = []
+
+    @b.guard
+    def tool(x):
+        calls.append(x)
+
+    tool(1)
+    with pytest.raises(BudgetExceeded):
+        tool(2)
+    assert calls == [1]
+
+
+# ------------------------------------------------------------------ helpers
+
+
+def test_find_trip_walks_cause_context_and_groups():
+    b = Breaker(max_steps=1)
+    b.step("t", {})
+    try:
+        b.step("t", {"x": 1})
+    except BudgetExceeded as e:
+        trip = e
+    wrapped = RuntimeError("Error running tool")
+    wrapped.__cause__ = trip
+    assert find_trip(wrapped) is trip
+    ctx = ValueError("x")
+    ctx.__context__ = wrapped
+    assert find_trip(ctx) is trip
+    if sys.version_info >= (3, 11):
+        group = ExceptionGroup("g", [ValueError("a"), wrapped])  # noqa: F821
+        assert find_trip(group) is trip
+    assert find_trip(ValueError("plain")) is None
+    assert find_trip(None) is None
+
+
+def test_report_to_dict_is_json_and_str_is_readable():
+    b = Breaker(name="my-agent", price_per_mtok=(1, 1))
+    b.record_usage(input_tokens=100, output_tokens=50)
+    for _ in range(3):
+        b.record_result("r", b.step("search", {"q": "x"}))
+    with pytest.raises(LoopDetected) as ei:
+        b.step("search", {"q": "x"})
+    d = ei.value.report.to_dict()
+    json.dumps(d)
+    assert d["reason"] == "repeat"
+    assert d["top_repeats"][0] == {"count": 4, "tool": "search", "args": '{"q": "x"}'}
+    text = str(ei.value)
+    assert text.startswith("loop-breaker stopped [my-agent]: search was called 4 times")
+    assert "3 steps run" in text and "150 tokens" in text and "$0.0001" in text
+    assert "4x  search" in text
+
+
+def test_report_when_not_tripped():
+    b = Breaker()
+    b.step("t", {})
+    r = b.report()
+    assert not r.tripped and r.reason is None
+    assert "no limit hit" in str(r)
+
+
+def test_repr():
+    assert "steps=0" in repr(Breaker())
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_steps": 0},
+        {"max_steps": -1},
+        {"max_steps": 1.5},
+        {"max_seconds": 0},
+        {"max_tokens": -5},
+        {"loop_threshold": 1},
+        {"loop_threshold": 30, "loop_window": 10},
+        {"similarity": 0},
+        {"similarity": 1.5},
+        {"price_per_mtok": (1,)},
+        {"price_per_mtok": (-1, 2)},
+    ],
+)
+def test_bad_settings_raise_value_error(kwargs):
+    with pytest.raises(ValueError):
+        Breaker(**kwargs)
+
+
+@pytest.mark.parametrize("kwargs", [{"max_steps": "10"}, {"max_steps": True}, {"similarity": "high"}, {"exclude_tools": "wait"}])
+def test_bad_types_raise_type_error(kwargs):
+    with pytest.raises(TypeError):
+        Breaker(**kwargs)
+
+
+def test_odd_argument_types_do_not_crash():
+    class Thing:
+        pass
+
+    b = Breaker(loop_threshold=2)
+    b.step("t", {"obj": Thing(), "set": {3, 1, 2}, "bytes": b"\x00\x01", "nan": float("nan"), "tuple": (1, 2)})
+    with pytest.raises(LoopDetected):
+        # a new Thing has a different memory address; it's stripped from repr
+        b.step("t", {"obj": Thing(), "set": {1, 2, 3}, "bytes": b"\x00\x01", "nan": float("nan"), "tuple": [1, 2]})
+
+
+def test_deeply_nested_args_do_not_crash():
+    deep = current = {}
+    for _ in range(200):
+        current["x"] = {}
+        current = current["x"]
+    b = Breaker()
+    b.step("t", deep)
+    b.step("t", None)
+    b.step("t", "")
+    b.step("t", [])
+
+
+def test_unicode_tool_names_and_args():
+    b = Breaker(loop_threshold=2)
+    b.step("recherche", {"requête": "météo à Paris ☔"})
+    with pytest.raises(LoopDetected):
+        b.step("recherche", {"requête": "MÉTÉO À PARIS ☔"})
+
+
+def test_parallel_steps_are_counted_exactly():
+    b = Breaker(max_steps=1000, loop_threshold=None)
+    errors = []
+
+    def worker(n):
+        for i in range(100):
+            try:
+                b.step("t", {"n": n, "i": i})
+            except BreakerTripped as e:  # pragma: no cover - should not happen
+                errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert b.steps == 800
+
+
+def test_parallel_steps_over_budget_stop_at_the_limit():
+    b = Breaker(max_steps=50, loop_threshold=None)
+    tripped = []
+
+    def worker(n):
+        for i in range(100):
+            try:
+                b.step("t", {"n": n, "i": i})
+            except BudgetExceeded as e:
+                tripped.append(e)
+                return
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert b.steps == 50
+    assert len(tripped) == 4
+    assert all(t is tripped[0] for t in tripped)

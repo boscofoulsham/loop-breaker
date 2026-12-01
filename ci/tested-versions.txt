@@ -1,0 +1,9 @@
+# Exact framework versions the adapters were last tested against (Dec 2026).
+# CI installs these with `pip install -c ci/tested-versions.txt` in the
+# "tested" job, and the newest allowed versions in the "latest" job.
+langgraph==1.2.24
+langchain-core==1.8.5
+openai-agents==0.26.1
+openai==3.61.0
+pydantic-ai-slim==2.77.0
+crewai==1.15.47
