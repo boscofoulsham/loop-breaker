@@ -76,9 +76,9 @@ def test_looping_graph_is_stopped():
     with pytest.raises(LoopDetected) as ei:
         app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
     r = ei.value.report
-    assert r.steps == 4 and r.blocked.tool == "search"
-    assert TOOL_RUNS == ["weather in Paris"] * 4  # the 5th call never ran
-    assert r.input_tokens == 500 and r.output_tokens == 50  # 5 model calls
+    assert r.steps == 5 and r.blocked.tool == "search"
+    assert TOOL_RUNS == ["weather in Paris"] * 5  # the 6th call never ran
+    assert r.input_tokens == 600 and r.output_tokens == 60  # 6 model calls
     assert r.recent[0].result == "no results"
 
 
@@ -103,11 +103,12 @@ def test_token_budget():
 
 
 def test_finishing_graph_is_untouched():
-    breaker = Breaker(max_steps=10)
+    cb = LoopBreakerCallback(Breaker(max_steps=10))
     app = build_graph(finishing_messages())
-    out = app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
+    out = app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [cb]})
     assert out["messages"][-1].content == "Sunny in both."
-    assert breaker.tripped is None and breaker.steps == 2
+    assert cb.last_breaker.tripped is None and cb.last_breaker.steps == 2
+    assert cb.breaker.steps == 0  # the breaker you pass is a template
 
 
 def test_still_stops_when_toolnode_swallows_errors():
@@ -126,12 +127,27 @@ def test_reused_callback_resets_between_runs():
     for _ in range(3):  # 2 tool calls per run; max_steps=3 is per run
         out = build_graph(finishing_messages()).invoke({"messages": [("user", "q")]}, config={"callbacks": [cb]})
         assert out["messages"][-1].content == "Sunny in both."
-        assert breaker.steps == 2 and breaker.tripped is None
+        assert cb.last_breaker.steps == 2 and cb.last_breaker.tripped is None
 
 
-def test_reset_each_run_false_keeps_one_budget():
+def test_per_run_false_keeps_one_budget():
     breaker = Breaker(max_steps=3)
-    cb = LoopBreakerCallback(breaker, reset_each_run=False)
+    cb = LoopBreakerCallback(breaker, per_run=False)
     build_graph(finishing_messages()).invoke({"messages": [("user", "q")]}, config={"callbacks": [cb]})
     with pytest.raises(BudgetExceeded):
         build_graph(finishing_messages()).invoke({"messages": [("user", "q")]}, config={"callbacks": [cb]})
+
+
+def test_concurrent_runs_on_one_callback_are_isolated():
+    import asyncio
+
+    cb = LoopBreakerCallback(Breaker(max_steps=3))
+
+    async def go():
+        return await asyncio.gather(
+            *[build_graph(finishing_messages()).ainvoke({"messages": [("user", "q")]}, config={"callbacks": [cb]}) for _ in range(4)]
+        )
+
+    outs = asyncio.run(go())  # 8 tool calls in total, 2 per run: fine per run
+    assert all(o["messages"][-1].content == "Sunny in both." for o in outs)
+    assert cb._runs.active() == 0  # nothing left behind once the runs end

@@ -103,9 +103,9 @@ def test_fp_polling_job_status_native():
 def test_bug_parallel_native_calls_results_go_to_the_wrong_step():
     # after_tool records ctx.tool_result onto "the latest step", not the step for that call.
     breaker = Breaker(max_steps=50)
-    with guard(breaker):
+    with guard(breaker) as hooks:
         kickoff(lambda n: [("search", {"query": "a"}), ("search", {"query": "b"})] if n == 1 else None)
-    recent = {s.args: s.result for s in breaker.report().recent}
+    recent = {s.args: s.result for s in hooks.last_breaker.report().recent}  # builder round 2: per-run copies
     assert recent == {'{"query": "a"}': "result for a", '{"query": "b"}': "result for b"}, recent
 
 

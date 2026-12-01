@@ -31,7 +31,6 @@ as ``__cause__``; ``find_trip`` digs it out.
 from __future__ import annotations
 
 import threading
-import weakref
 from typing import Any
 
 try:
@@ -41,6 +40,7 @@ except ImportError as e:  # pragma: no cover - depends on what's installed
         "loop_breaker.openai_agents needs openai-agents>=0.26. Install it with: pip install 'loop-breaker[openai-agents]'"
     ) from e
 
+from ._runs import PerRun
 from .core import Breaker, Step
 
 __all__ = ["LoopBreakerHooks"]
@@ -49,61 +49,57 @@ __all__ = ["LoopBreakerHooks"]
 class LoopBreakerHooks(RunHooks):  # type: ignore[misc]
     """Pass as ``Runner.run(..., hooks=LoopBreakerHooks(breaker))``.
 
-    The breaker is reset when a new run starts (a new run context reaches
-    ``on_llm_start``), so reusing one hooks object for runs one after another
-    is fine. Runs going at the same time need a hooks object and a breaker
-    each (``breaker.fresh()``). Pass ``reset_each_run=False`` to keep one
-    budget across several runs.
+    The breaker you pass is a template: each run gets its own copy, so one
+    hooks object can serve runs one after another or at the same time. A
+    run is recognised by its usage object, which the SDK shares between the
+    run context and every ToolContext of that run. ``last_breaker`` is the
+    copy used by the most recent run. ``per_run=False`` shares the breaker
+    itself (one budget) across runs.
     """
 
-    def __init__(self, breaker: Breaker, *, reset_each_run: bool = True) -> None:
+    def __init__(self, breaker: Breaker, *, per_run: bool = True) -> None:
         super().__init__()
         self.breaker = breaker
-        self.reset_each_run = reset_each_run
-        self._steps: dict[str, Step] = {}
+        self._runs = PerRun(breaker, per_run)
+        self._steps: dict[tuple[int, str], tuple[Breaker, Step]] = {}
         self._lock = threading.Lock()
-        self._run_ref: Any = None
 
-    def _maybe_new_run(self, context: Any) -> None:
-        if not self.reset_each_run:
-            return
-        with self._lock:
-            current = self._run_ref() if self._run_ref is not None else None
-            if current is context:
-                return
-            try:
-                self._run_ref = weakref.ref(context)
-            except TypeError:  # pragma: no cover - contexts are plain dataclasses
-                self._run_ref = lambda: context
-            self._steps.clear()
-        self.breaker.new_run()
+    @property
+    def last_breaker(self) -> Breaker | None:
+        return self._runs.last
+
+    def _breaker(self, context: Any) -> Breaker:
+        usage = getattr(context, "usage", None)
+        return self._runs.for_object(usage if usage is not None else context)
 
     async def on_llm_start(self, context: Any, agent: Any, system_prompt: Any, input_items: Any) -> None:
-        self._maybe_new_run(context)
-        self.breaker.check()
+        self._breaker(context).check()
 
     async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
+        breaker = self._breaker(context)
         usage = getattr(response, "usage", None)
         if usage is None:
-            self.breaker.check()
+            breaker.check()
             return
-        self.breaker.record_usage(
+        breaker.record_usage(
             input_tokens=getattr(usage, "input_tokens", 0) or 0,
             output_tokens=getattr(usage, "output_tokens", 0) or 0,
         )
 
     async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+        breaker = self._breaker(context)
         name = getattr(context, "tool_name", None) or getattr(tool, "name", None) or type(tool).__name__
         args = getattr(context, "tool_arguments", None)
-        step = self.breaker.step(name, args)
+        step = breaker.step(name, args)
         call_id = getattr(context, "tool_call_id", None)
         if call_id:
             with self._lock:
-                self._steps[call_id] = step
+                self._steps[(id(breaker), call_id)] = (breaker, step)
 
     async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
+        breaker = self._breaker(context)
         call_id = getattr(context, "tool_call_id", None)
         with self._lock:
-            step = self._steps.pop(call_id, None) if call_id else None
-        if step is not None:
-            self.breaker.record_result(result, step)
+            entry = self._steps.pop((id(breaker), call_id), None) if call_id else None
+        if entry is not None:
+            entry[0].record_result(result, entry[1])

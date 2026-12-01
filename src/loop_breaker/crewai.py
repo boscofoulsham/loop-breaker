@@ -54,6 +54,7 @@ except ImportError as e:  # pragma: no cover - depends on what's installed
         "loop_breaker.crewai needs crewai>=1.15. Install it with: pip install 'loop-breaker[crewai]'"
     ) from e
 
+from ._runs import PerRun
 from .core import Breaker, BreakerTripped, Step
 from .similarity import canonical
 
@@ -72,19 +73,41 @@ def _abort(trip: BreakerTripped) -> HookAborted:
 
 
 class LoopBreakerHooks:
-    """Registers CrewAI hooks that feed a Breaker. Use ``guard(breaker)``."""
+    """Registers CrewAI hooks that feed a Breaker. Use ``guard(breaker)``.
 
-    def __init__(self, breaker: Breaker, *, reset: bool = True) -> None:
+    The breaker you pass is a template: each crew run gets its own copy,
+    keyed by the Crew object the hooks see. ``kickoff_for_each`` and
+    ``akickoff_for_each`` copy the crew for every input, so each input gets
+    its own breaker; separate crews kicked off at the same time do too.
+    Kicking off the *same* Crew object twice inside one ``guard()`` block
+    shares one breaker. ``last_breaker`` is the most recent copy;
+    ``per_run=False`` shares the breaker itself (one budget).
+    """
+
+    def __init__(self, breaker: Breaker, *, per_run: bool = True) -> None:
         self.breaker = breaker
-        self.reset = reset
-        self._last_usage: dict[int, tuple[int, int, int]] = {}
+        self._runs = PerRun(breaker, per_run)
+        self._last_usage: dict[tuple[int, int], tuple[int, int, int]] = {}
         # Before- and after-tool hooks get different context objects but the
         # same tool_input dict (crewai/agents/agent_executor.py and
         # utilities/agent_utils.py), so match on that; fall back to name+args.
-        self._by_input: dict[int, Step] = {}
-        self._by_call: dict[tuple[str, str], list[Step]] = {}
+        self._by_input: dict[int, tuple[Breaker, Step]] = {}
+        self._by_call: dict[tuple[str, str], list[tuple[Breaker, Step]]] = {}
         self._lock = threading.Lock()
         self._registered = False
+
+    @property
+    def last_breaker(self) -> Breaker | None:
+        return self._runs.last
+
+    def _breaker(self, ctx: Any) -> Breaker:
+        # The crew (a copy per input in kickoff_for_each) identifies the run;
+        # an agent kicked off on its own has no crew.
+        for attr in ("crew", "agent", "executor"):
+            owner = getattr(ctx, attr, None)
+            if owner is not None:
+                return self._runs.for_object(owner)
+        return self._runs.for_key("no-owner")
 
     # hooks -----------------------------------------------------------------
 
@@ -93,44 +116,47 @@ class LoopBreakerHooks:
         return (str(ctx.tool_name), canonical(ctx.tool_input or {}))
 
     def before_tool(self, ctx: Any) -> None:
+        breaker = self._breaker(ctx)
         try:
-            step = self.breaker.step(ctx.tool_name, dict(ctx.tool_input or {}))
+            step = breaker.step(ctx.tool_name, dict(ctx.tool_input or {}))
         except BreakerTripped as trip:
             raise _abort(trip) from trip
+        entry = (breaker, step)
         with self._lock:
-            self._by_input[id(ctx.tool_input)] = step
-            self._by_call.setdefault(self._call_key(ctx), []).append(step)
+            self._by_input[id(ctx.tool_input)] = entry
+            self._by_call.setdefault(self._call_key(ctx), []).append(entry)
         return None
 
     def after_tool(self, ctx: Any) -> None:
         key = self._call_key(ctx)
         with self._lock:
-            step = self._by_input.pop(id(ctx.tool_input), None)
+            entry = self._by_input.pop(id(ctx.tool_input), None)
             queue = self._by_call.get(key) or []
-            if step is None and queue:
-                step = queue.pop(0)
-            elif step is not None and step in queue:
-                queue.remove(step)
+            if entry is None and queue:
+                entry = queue.pop(0)
+            elif entry is not None and entry in queue:
+                queue.remove(entry)
             if not queue:
                 self._by_call.pop(key, None)
         result = getattr(ctx, "tool_result", None)
-        if step is None or (isinstance(result, str) and result.startswith(_CREWAI_REFUSAL)):
+        if entry is None or (isinstance(result, str) and result.startswith(_CREWAI_REFUSAL)):
             return None
-        self.breaker.record_result(result, step)
+        entry[0].record_result(result, entry[1])
         return None  # keep the original result
 
     def before_llm(self, ctx: Any) -> None:
+        breaker = self._breaker(ctx)
         try:
-            self.breaker.check()
+            breaker.check()
         except BreakerTripped as trip:
             raise _abort(trip) from trip
         # The LLM's counters are lifetime totals: remember where they stood
-        # the first time we see this LLM so earlier runs aren't counted.
+        # the first time this run sees this LLM so earlier runs aren't counted.
         llm = getattr(ctx, "llm", None)
         now = self._usage_totals(llm)
         if now is not None:
             with self._lock:
-                self._last_usage.setdefault(id(llm), now)
+                self._last_usage.setdefault((id(breaker), id(llm)), now)
         return None
 
     @staticmethod
@@ -145,17 +171,18 @@ class LoopBreakerHooks:
             return None
 
     def after_llm(self, ctx: Any) -> None:
+        breaker = self._breaker(ctx)
         llm = getattr(ctx, "llm", None)
         now = self._usage_totals(llm)
         if now is None:
             return None
         with self._lock:
-            prev = self._last_usage.get(id(llm), (0, 0, 0))
-            self._last_usage[id(llm)] = now
+            prev = self._last_usage.get((id(breaker), id(llm)), (0, 0, 0))
+            self._last_usage[(id(breaker), id(llm))] = now
         d_in, d_out, d_total = (max(0, a - b) for a, b in zip(now, prev))
         if d_in or d_out or d_total:
             try:
-                self.breaker.record_usage(
+                breaker.record_usage(
                     input_tokens=d_in,
                     output_tokens=d_out,
                     tokens=d_total if d_total > d_in + d_out else None,
@@ -186,24 +213,18 @@ class LoopBreakerHooks:
             self._registered = False
 
     def __enter__(self) -> "LoopBreakerHooks":
-        # One `with guard(...)` block is one run: reset a used breaker.
-        if self.reset:
-            self.breaker.new_run()
+        self._runs.clear()
         with self._lock:
             self._last_usage.clear()
             self._by_input.clear()
             self._by_call.clear()
-        self.breaker.start()
         return self.register()
 
     def __exit__(self, *exc: Any) -> None:
         self.unregister()
 
 
-def guard(breaker: Breaker, *, reset: bool = True) -> LoopBreakerHooks:
-    """Context manager: CrewAI hooks feed ``breaker`` while the block is open.
-
-    Entering the block resets a used breaker (``reset=False`` keeps one
-    budget across several blocks). Use one block per kickoff.
-    """
-    return LoopBreakerHooks(breaker, reset=reset)
+def guard(breaker: Breaker, *, per_run: bool = True) -> LoopBreakerHooks:
+    """Context manager: CrewAI hooks feed a copy of ``breaker`` per crew run
+    while the block is open (``per_run=False``: the breaker itself)."""
+    return LoopBreakerHooks(breaker, per_run=per_run)

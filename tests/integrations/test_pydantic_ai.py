@@ -61,9 +61,9 @@ def test_looping_agent_is_stopped_with_our_exception():
     with pytest.raises(LoopDetected) as ei:
         agent.run_sync("weather?", usage_limits=NO_LIMITS)
     r = ei.value.report
-    assert TOOL_RUNS == ["weather in Paris"] * 4
-    assert r.steps == 4 and r.blocked.tool == "search"
-    assert r.input_tokens == 500 and r.output_tokens == 50
+    assert TOOL_RUNS == ["weather in Paris"] * 5
+    assert r.steps == 5 and r.blocked.tool == "search"
+    assert r.input_tokens == 600 and r.output_tokens == 60
     assert r.recent[0].result == "no results"
 
 

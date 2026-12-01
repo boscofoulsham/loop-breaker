@@ -89,10 +89,10 @@ def test_reused_hooks_and_breaker_reset_between_runs():
         model = Scripted(lambda n: [call(n, "search", '{"query": "q%d"}' % n)] if n <= 2 else [text("ok")])
         agent = Agent(name="a", instructions="x", model=model, tools=[search])
         assert asyncio.run(Runner.run(agent, "q", hooks=hooks, max_turns=20)).final_output == "ok"
-        assert breaker.steps == 2
+        assert hooks.last_breaker.steps == 2  # builder round 2: per-run copies
     # opting out keeps one budget across runs
     shared = Breaker(max_steps=3, loop_threshold=None)
-    hooks = LoopBreakerHooks(shared, reset_each_run=False)
+    hooks = LoopBreakerHooks(shared, per_run=False)
     with pytest.raises(Exception) as ei:
         for _ in range(2):
             model = Scripted(lambda n: [call(n, "search", '{"query": "q%d"}' % n)] if n <= 2 else [text("ok")])

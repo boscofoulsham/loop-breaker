@@ -496,7 +496,7 @@ def test_openai_agents_handoff_does_not_reset_the_breaker():
     with pytest.raises(Exception) as ei:
         asyncio.run(Runner.run(first, "q", hooks=LoopBreakerHooks(Breaker()), max_turns=30))
     assert isinstance(find_trip(ei.value), LoopDetected)
-    assert OAI_RUNS.count("stuck") == 4
+    assert OAI_RUNS.count("stuck") == 5  # builder: default threshold is now 6
 
 
 # --------------------------------------------------------------------------
@@ -546,11 +546,11 @@ def test_crewai_parallel_identical_calls_get_their_own_results():
     from loop_breaker.crewai import guard
 
     b = Breaker(max_steps=50)
-    with guard(b):
+    with guard(b) as hooks:
         _crew(lambda n: [("lookup", {"key": "a"}), ("lookup", {"key": "a"}), ("lookup", {"key": "b"})] if n == 1 else None, []).kickoff(
             inputs={"x": 1}
         )
-    pairs = [(json.loads(s.args)["key"], s.result) for s in b.report().recent]
+    pairs = [(json.loads(s.args)["key"], s.result) for s in hooks.last_breaker.report().recent]  # builder: per-run copies
     assert len(pairs) == 3
     assert all(r is not None and r.endswith(f"for {k}") for k, r in pairs), pairs
     assert len({r for _, r in pairs}) == 3  # no result recorded twice

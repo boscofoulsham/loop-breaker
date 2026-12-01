@@ -76,9 +76,9 @@ def test_looping_crew_is_stopped():
     # just before it, but it keeps asking the model; the tool ran once.
     assert TOOL_RUNS == ["weather in Paris"]
     r = trip.report
-    assert r.steps == 4 and r.blocked.tool == "search"
+    assert r.steps == 5 and r.blocked.tool == "search"
     assert r.recent[0].result is not None and "no results" in r.recent[0].result
-    assert r.input_tokens == 500 and r.output_tokens == 50
+    assert r.input_tokens == 600 and r.output_tokens == 60
 
 
 def test_hooks_are_removed_after_the_block():
@@ -113,18 +113,19 @@ def test_token_budget():
 
 def test_finishing_crew_is_untouched():
     breaker = Breaker(max_steps=10)
-    with guard(breaker):
+    with guard(breaker) as hooks:
         out = kickoff(lambda n: {1: "weather in Paris", 2: "weather in Lyon"}.get(n))
     assert "Sunny" in str(out)
-    assert breaker.tripped is None and breaker.steps == 2
+    assert hooks.last_breaker.tripped is None and hooks.last_breaker.steps == 2
+    assert breaker.steps == 0  # the breaker you pass is a template
 
 
 def test_reusing_a_breaker_for_a_second_guard_block_starts_fresh():
     breaker = Breaker(max_steps=3)
     for _ in range(2):
-        with guard(breaker):
+        with guard(breaker) as hooks:
             out = kickoff(lambda n: {1: "weather in Paris", 2: "weather in Lyon"}.get(n))
-        assert "Sunny" in str(out) and breaker.steps == 2
+        assert "Sunny" in str(out) and hooks.last_breaker.steps == 2
 
 
 def test_token_budget_crossed_on_the_final_answer_still_raises():

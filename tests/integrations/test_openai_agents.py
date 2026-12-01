@@ -73,7 +73,8 @@ class ScriptedModel(Model):
 
 
 def run(agent, breaker, max_turns=50):
-    return asyncio.run(Runner.run(agent, "weather?", hooks=LoopBreakerHooks(breaker), max_turns=max_turns))
+    # per_run=False so tests can read the breaker they passed in
+    return asyncio.run(Runner.run(agent, "weather?", hooks=LoopBreakerHooks(breaker, per_run=False), max_turns=max_turns))
 
 
 @pytest.fixture(autouse=True)
@@ -88,11 +89,11 @@ def test_looping_agent_is_stopped():
         run(agent, breaker)
     trip = find_trip(ei.value)
     assert isinstance(trip, LoopDetected), repr(ei.value)
-    assert trip is breaker.tripped
-    assert TOOL_RUNS == ["weather in Paris"] * 4
+    assert trip.report.steps == 5
+    assert TOOL_RUNS == ["weather in Paris"] * 5
     r = trip.report
-    assert r.steps == 4 and r.blocked.tool == "search"
-    assert r.input_tokens == 500 and r.output_tokens == 50
+    assert r.steps == 5 and r.blocked.tool == "search"
+    assert r.input_tokens == 600 and r.output_tokens == 60
     assert r.recent[0].result == "no results"
 
 
@@ -131,3 +132,18 @@ def test_finishing_agent_is_untouched():
     result = run(agent, breaker)
     assert result.final_output == "done"
     assert breaker.tripped is None and breaker.steps == 2
+
+
+def test_one_hooks_object_serves_concurrent_runs_separately():
+    hooks = LoopBreakerHooks(Breaker(max_steps=3))
+
+    def agent_for(tag):
+        model = ScriptedModel(lambda n: {1: f"{tag} paris", 2: f"{tag} lyon"}.get(n))
+        return Agent(name=tag, instructions="x", model=model, tools=[search])
+
+    async def go():
+        return await asyncio.gather(*[Runner.run(agent_for(t), "q", hooks=hooks, max_turns=20) for t in "abcd"])
+
+    outs = asyncio.run(go())  # 8 tool calls in total, 2 per run
+    assert [o.final_output for o in outs] == ["done"] * 4
+    assert hooks.last_breaker.steps == 2 and hooks.breaker.steps == 0
