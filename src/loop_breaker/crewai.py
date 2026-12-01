@@ -32,17 +32,22 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from crewai.hooks import (
-    HookAborted,
-    register_after_llm_call_hook,
-    register_after_tool_call_hook,
-    register_before_llm_call_hook,
-    register_before_tool_call_hook,
-    unregister_after_llm_call_hook,
-    unregister_after_tool_call_hook,
-    unregister_before_llm_call_hook,
-    unregister_before_tool_call_hook,
-)
+try:
+    from crewai.hooks import (
+        HookAborted,
+        register_after_llm_call_hook,
+        register_after_tool_call_hook,
+        register_before_llm_call_hook,
+        register_before_tool_call_hook,
+        unregister_after_llm_call_hook,
+        unregister_after_tool_call_hook,
+        unregister_before_llm_call_hook,
+        unregister_before_tool_call_hook,
+    )
+except ImportError as e:  # pragma: no cover - depends on what's installed
+    raise ImportError(
+        "loop_breaker.crewai needs crewai>=1.15. Install it with: pip install 'loop-breaker[crewai]'"
+    ) from e
 
 from .core import Breaker, BreakerTripped
 

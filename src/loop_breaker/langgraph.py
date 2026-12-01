@@ -32,7 +32,12 @@ import threading
 from typing import Any
 from uuid import UUID
 
-from langchain_core.callbacks import BaseCallbackHandler
+try:
+    from langchain_core.callbacks import BaseCallbackHandler
+except ImportError as e:  # pragma: no cover - depends on what's installed
+    raise ImportError(
+        "loop_breaker.langgraph needs langchain-core>=1.8. Install it with: pip install 'loop-breaker[langgraph]'"
+    ) from e
 
 from .core import Breaker, Step
 

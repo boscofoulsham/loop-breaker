@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  core:
+    name: core (${{ matrix.os }}, py${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev]"
+      - name: Tests (adapter tests skip without their framework)
+        run: python -m pytest
+      - name: Install the built package in a clean venv and run the CLI
+        run: |
+          python -m pip install build
+          python -m build
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/python -m pip install dist/*.whl
+          /tmp/smoke/bin/loop-breaker --version
+          /tmp/smoke/bin/loop-breaker demo
+          set +e
+          /tmp/smoke/bin/loop-breaker replay tests/fixtures/claude_stream.jsonl
+          test $? -eq 2
+
+  adapters:
+    name: ${{ matrix.extra }} (${{ matrix.deps }} versions)
+    strategy:
+      fail-fast: false
+      matrix:
+        extra: [langgraph, openai-agents, pydantic-ai, crewai]
+        deps: [tested, latest]
+        include:
+          - extra: langgraph
+            test: tests/integrations/test_langgraph.py
+          - extra: openai-agents
+            test: tests/integrations/test_openai_agents.py
+          - extra: pydantic-ai
+            test: tests/integrations/test_pydantic_ai.py
+          - extra: crewai
+            test: tests/integrations/test_crewai.py
+    runs-on: ubuntu-latest
+    env:
+      CREWAI_DISABLE_TELEMETRY: "true"
+      OTEL_SDK_DISABLED: "true"
+      OPENAI_AGENTS_DISABLE_TRACING: "1"
+      PYDANTIC_AI_NO_BANNER: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - name: Install with the exact tested versions
+        if: matrix.deps == 'tested'
+        run: python -m pip install -e ".[${{ matrix.extra }},dev]" -c ci/tested-versions.txt
+      - name: Install with the newest allowed versions
+        if: matrix.deps == 'latest'
+        run: python -m pip install --upgrade -e ".[${{ matrix.extra }},dev]"
+      - run: python -m pip list
+      - name: Adapter tests (must run, not skip)
+        shell: bash  # bash -eo pipefail: a failing pytest fails the step
+        run: |
+          python -m pytest ${{ matrix.test }} -v -rs -W ignore::DeprecationWarning | tee out.txt
+          if grep -q SKIPPED out.txt; then echo "adapter tests were skipped"; exit 1; fi

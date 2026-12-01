@@ -30,7 +30,12 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from pydantic_ai.capabilities import AbstractCapability
+try:
+    from pydantic_ai.capabilities import AbstractCapability
+except ImportError as e:  # pragma: no cover - depends on what's installed
+    raise ImportError(
+        "loop_breaker.pydantic_ai needs pydantic-ai-slim>=2.77. Install it with: pip install 'loop-breaker[pydantic-ai]'"
+    ) from e
 
 from .core import Breaker, Step
 

@@ -33,7 +33,12 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-from agents import RunHooks
+try:
+    from agents import RunHooks
+except ImportError as e:  # pragma: no cover - depends on what's installed
+    raise ImportError(
+        "loop_breaker.openai_agents needs openai-agents>=0.26. Install it with: pip install 'loop-breaker[openai-agents]'"
+    ) from e
 
 from .core import Breaker, Step
 
