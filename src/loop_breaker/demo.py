@@ -1,0 +1,56 @@
+"""A toy agent that never stops, used by ``loop-breaker demo`` and the tests.
+
+The "model" is scripted: it searches, gets nothing back, and keeps asking the
+same question in slightly different words. No network, no API key.
+"""
+
+from __future__ import annotations
+
+import itertools
+from typing import Callable, Iterator
+
+from .core import Breaker, BreakerTripped
+
+QUERIES = [
+    "weather in Paris",
+    "Paris weather forecast",
+    "Weather in Paris",
+    "paris weather today",
+    "weather in  paris",
+    "weather in Paris ",
+]
+
+
+def scripted_model() -> Iterator[tuple[str, dict[str, str]]]:
+    """Yields (tool, args) forever, like a model stuck on one idea."""
+    for q in itertools.cycle(QUERIES):
+        yield "search", {"query": q}
+
+
+def run_toy_agent(breaker: Breaker, say: Callable[[str], None] = print) -> BreakerTripped:
+    """Run the toy agent under ``breaker`` until the breaker stops it."""
+
+    @breaker.guard
+    def search(query: str) -> str:
+        return "no results"
+
+    model = scripted_model()
+    try:
+        with breaker:
+            for turn in itertools.count(1):
+                breaker.check()  # before each model call
+                tool, args = next(model)
+                breaker.record_usage(input_tokens=900 + 120 * turn, output_tokens=35)
+                say(f"turn {turn}: model asks for {tool}({args['query']!r})")
+                search(**args)
+    except BreakerTripped as trip:
+        return trip
+    raise AssertionError("unreachable: the toy agent loops forever")
+
+
+def main(say: Callable[[str], None] = print) -> BreakerTripped:
+    breaker = Breaker(max_steps=25, max_tokens=60_000, price_per_mtok=(3.0, 15.0), name="toy-agent")
+    trip = run_toy_agent(breaker, say)
+    say("")
+    say(str(trip))
+    return trip

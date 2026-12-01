@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "loop-breaker"
+version = "0.1.0"
+description = "A circuit breaker for AI agents: stop runaway runs by step count, wall time, token or cost budget, and repeated tool calls, with a readable report."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Bosco Foulsham" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = [
+    "ai-agents",
+    "agents",
+    "circuit-breaker",
+    "loop-detection",
+    "budget",
+    "langgraph",
+    "openai-agents",
+    "pydantic-ai",
+    "crewai",
+    "llm",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+# Adapters are optional. Each range starts at the version the adapter was
+# tested against (see ci/tested-versions.txt) and stops before the next major.
+langgraph = ["langgraph>=1.2,<2", "langchain-core>=1.8,<2"]
+openai-agents = ["openai-agents>=0.26,<1"]
+pydantic-ai = ["pydantic-ai-slim>=2.77,<3"]
+crewai = ["crewai>=1.15,<2"]
+dev = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/boscofoulsham/loop-breaker"
+Repository = "https://github.com/boscofoulsham/loop-breaker"
+Issues = "https://github.com/boscofoulsham/loop-breaker/issues"
+
+[project.scripts]
+loop-breaker = "loop_breaker.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/loop_breaker"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml", "demo.tape", "ci"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
