@@ -2,6 +2,10 @@
 loops that must. Used by tests/test_realistic.py and by the table in the
 README (run ``python tests/realistic_traces.py`` to regenerate it).
 
+NORMAL / LOOPS were written by the builder. REVIEW_NORMAL / REVIEW_LOOPS
+(N1-N10, L1-L5) were written by an independent reviewer who hadn't seen the
+detection rules' tuning; the default is chosen on both sets together.
+
 Each trace is a list of (tool, args, result) in call order. ``result`` None
 means the result isn't known when the next call is made (parallel calls in
 one model message).
@@ -114,6 +118,144 @@ LOOPS: dict[str, Trace] = {
 }
 
 
+# --- written by the independent reviewer (round 2) ---
+
+REVIEW_NORMAL: dict[str, Trace] = {
+    "N1 search refines its query": [
+        ("web_search", {"query": q}, r)
+        for q, r in [
+            ("stripe webhook signature", "10 results: Stripe docs ..."),
+            ("stripe webhook signature verification failed", "8 results: StackOverflow ..."),
+            ("stripe webhook signature verification failed express", "6 results: express.raw ..."),
+            ("stripe webhook signature verification failed express raw body", "4 results: bodyParser ..."),
+            ("stripe webhook signature verification failed express raw body nextjs", "3 results: route handler ..."),
+        ]
+    ],
+    "N2 parallel fan-out of related searches": [
+        ("web_search", {"query": q}, None)
+        for q in [
+            "OpenAI agents SDK max_turns",
+            "OpenAI agents SDK max_turns default",
+            "OpenAI agents SDK max_turns error",
+            "OpenAI agents SDK max_turns exceeded",
+            "OpenAI agents SDK max_turns override",
+        ]
+    ],
+    "N3 read several sibling files in turn": [
+        ("read_file", {"path": p}, f"<contents of {p}>")
+        for p in [
+            "src/models/user.py",
+            "src/models/users.py",
+            "src/models/user_service.py",
+            "src/models/user_schema.py",
+            "src/models/user_settings.py",
+            "src/models/user_session.py",
+        ]
+    ],
+    "N4 retry a flaky API with exponential backoff (429 x4, then 200)": [
+        s
+        for i, r in enumerate(["429 Too Many Requests"] * 4 + ["200 OK: 312 records"])
+        for s in ([("sleep", {"seconds": 2**i}, f"slept {2 ** i}s")] if i else [])
+        + [("http_get", {"url": "https://api.example.com/v2/export"}, r)]
+    ],
+    "N5 poll CI with a wait tool: in_progress x6, then completed": [
+        s
+        for st in ["in_progress"] * 6 + ["completed: success"]
+        for s in [
+            ("wait", {"seconds": 30}, "waited 30s"),
+            ("get_workflow_run", {"repo": "acme/api", "run": "deploy.yml"}, {"status": st}),
+        ]
+    ],
+    "N6 poll an export: same answer 4 times, then ready": [
+        ("get_export_status", {"export_id": "exp_abc"}, {"status": s}) for s in ["processing"] * 4 + ["ready"]
+    ],
+    "N7 batch of near-identical calls with different ids": [
+        ("get_customer", {"customer_id": c, "expand": ["subscriptions", "invoices"]}, None)
+        for c in ["cus_QbRtLmPx", "cus_ZpWnKcTe", "cus_HdVuYsJa", "cus_MfGoXiBr", "cus_TlCeNqUw", "cus_AyDkSvOh"]
+    ],
+    "N8 test-fix-test, test output changes each run": [
+        s
+        for i, out in enumerate(
+            ["FAILED test_tax (3 failed)", "FAILED test_tax_rounding (2 failed)", "FAILED test_currency (1 failed)", "24 passed"]
+        )
+        for s in [
+            ("edit_file", {"path": "billing/tax.py", "old": f"v{i}", "new": f"v{i + 1}"}, "edited"),
+            ("bash", {"command": "pytest -q tests/billing"}, out),
+        ]
+    ],
+    "N9 test-fix-test, same failure while different fixes are tried": [
+        s
+        for fix, out in [
+            ("round(x, 2)", "1 failed: test_tax_rounding"),
+            ("Decimal(x).quantize(Decimal('0.01'))", "1 failed: test_tax_rounding"),
+            ("math.floor(x * 100) / 100", "1 failed: test_tax_rounding"),
+            ("int(x * 100 + 0.5) / 100", "1 failed: test_tax_rounding"),
+            ("Decimal(str(x)).quantize(Decimal('0.01'), ROUND_HALF_UP)", "24 passed"),
+        ]
+        for s in [
+            ("edit_file", {"path": "billing/tax.py", "new": f"return {fix}"}, "edited"),
+            ("bash", {"command": "pytest -q tests/billing"}, out),
+        ]
+    ],
+    "N10 browser agent clicks Next through 6 result pages": [
+        s
+        for p in range(1, 7)
+        for s in [
+            ("extract_page_content", {"goal": "list product names and prices"}, f"page {p}: 20 products ..."),
+            ("click_element", {"selector": "a[aria-label='Next page']"}, "clicked"),
+        ]
+    ],
+}
+
+REVIEW_LOOPS: dict[str, Trace] = {
+    "L1 re-reading the same file between other calls": [
+        s
+        for _ in range(10)
+        for s in [
+            ("read_file", {"path": "config/settings.yaml"}, "db: {host: localhost}"),
+            ("grep", {"pattern": "DATABASE_URL", "path": "src"}, "no matches"),
+        ]
+    ],
+    "L2 search that only adds filler words, always empty": [
+        ("search_docs", {"query": q}, "[]")
+        for q in [
+            "langgraph postgres checkpointer setup",
+            "langgraph postgres checkpointer setup guide",
+            "how to langgraph postgres checkpointer setup",
+            "langgraph postgres checkpointer setup tutorial",
+            "langgraph postgres checkpointer setup please",
+            "langgraph postgres checkpointer setup docs",
+            "langgraph postgres checkpointer setup",
+        ]
+        * 2
+    ],
+    "L3 same failing call, error carries a fresh request id": [
+        (
+            "create_charge",
+            {"amount": 5000, "currency": "usd", "customer": "cus_QbRtLmPx"},
+            {"error": "card_declined", "request_id": f"req_{i:08x}a7"},
+        )
+        for i in range(20)
+    ],
+    "L4 duplicate side effect: the same email sent again and again": [
+        (
+            "send_email",
+            {"to": "ops@example.com", "subject": "Deploy finished", "body": "Deploy of api finished."},
+            f"sent, message id <{i * 7919:x}@mail>",
+        )
+        for i in range(20)
+    ],
+    "L5 edit flip-flop with the same failing test": [
+        s
+        for i in range(8)
+        for s in [
+            ("edit_file", {"path": "app.py", "old": "a" if i % 2 else "b", "new": "b" if i % 2 else "a"}, "edited"),
+            ("bash", {"command": "pytest -q"}, "1 failed: test_app"),
+        ]
+    ],
+}
+
+
 def run(trace: Trace, **limits: Any) -> int | None:
     """Return the 1-based index of the blocked call, or None if it never trips."""
     b = Breaker(**limits)
@@ -127,19 +269,26 @@ def run(trace: Trace, **limits: Any) -> int | None:
     return None
 
 
-def table(thresholds=(3, 4, 5, 6), similarity: float = 0.85) -> str:
-    rows = ["| loop_threshold | normal traces stopped (false positives) | loops caught | avg calls before a loop is stopped |", "|---|---|---|---|"]
+def table(thresholds=(4, 5, 6, 7, 8)) -> str:
+    normal = {**NORMAL, **REVIEW_NORMAL}
+    loops = {**LOOPS, **REVIEW_LOOPS}
+    rows = [
+        "| loop_threshold | false positives: builder's 14 | reviewer's 10 | all 24 | loops caught (of 11) | avg calls run before a caught loop is stopped |",
+        "|---|---|---|---|---|---|",
+    ]
     for t in thresholds:
-        fp = [name for name, tr in NORMAL.items() if run(tr, loop_threshold=t, similarity=similarity)]
-        caught = [run(tr, loop_threshold=t, similarity=similarity) for tr in LOOPS.values()]
-        hits = [c for c in caught if c]
+        fp_b = sum(1 for tr in NORMAL.values() if run(tr, loop_threshold=t))
+        fp_r = sum(1 for tr in REVIEW_NORMAL.values() if run(tr, loop_threshold=t))
+        hits = [c for c in (run(tr, loop_threshold=t) for tr in loops.values()) if c]
         avg = sum(c - 1 for c in hits) / len(hits) if hits else float("nan")
-        rows.append(f"| {t}{' (default)' if t == 5 else ''} | {len(fp)} of {len(NORMAL)} | {len(hits)} of {len(LOOPS)} | {avg:.1f} |")
+        rows.append(
+            f"| {t}{' (default)' if t == 6 else ''} | {fp_b} | {fp_r} | {fp_b + fp_r} | {len(hits)} | {avg:.1f} |"
+        )
     return "\n".join(rows)
 
 
 if __name__ == "__main__":
     print(table())
     print()
-    for name, tr in {**NORMAL, **LOOPS}.items():
+    for name, tr in {**NORMAL, **REVIEW_NORMAL, **LOOPS, **REVIEW_LOOPS}.items():
         print(f"{name}: {run(tr)}")

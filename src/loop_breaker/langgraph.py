@@ -44,6 +44,7 @@ except ImportError as e:  # pragma: no cover - depends on what's installed
         "loop_breaker.langgraph needs langchain-core>=1.8. Install it with: pip install 'loop-breaker[langgraph]'"
     ) from e
 
+from ._runs import PerRun
 from .core import Breaker, Step
 
 __all__ = ["LoopBreakerCallback"]
@@ -75,60 +76,87 @@ def _usage_from_result(response: Any) -> tuple[int | None, int | None]:
 class LoopBreakerCallback(BaseCallbackHandler):
     """Feeds every tool call and model call in a LangChain/LangGraph run to a Breaker.
 
-    The breaker is reset when a new top-level run starts (``invoke``,
-    ``ainvoke``, ``stream``...), so one callback can be reused for runs one
-    after another. Runs going at the same time need a callback and a breaker
-    each (``breaker.fresh()``). Pass ``reset_each_run=False`` to keep one
-    budget across several runs.
+    The breaker you pass is a template: each top-level run (``invoke``,
+    ``ainvoke``, ``stream``, every input of ``batch``...) gets its own copy,
+    so one callback can serve runs one after another or at the same time.
+    ``last_breaker`` is the copy used by the most recent run. Pass
+    ``per_run=False`` to share the breaker itself (one budget) across runs.
     """
 
     raise_error = True  # re-raise instead of logging
     run_inline = True  # run in the caller's thread/loop so the raise reaches the run
 
-    def __init__(self, breaker: Breaker, *, reset_each_run: bool = True) -> None:
+    def __init__(self, breaker: Breaker, *, per_run: bool = True) -> None:
         super().__init__()
         self.breaker = breaker
-        self.reset_each_run = reset_each_run
-        self._steps: dict[UUID, Step] = {}
-        self._roots: set[UUID] = set()
-        self._lock = threading.Lock()
+        self._runs = PerRun(breaker, per_run)
+        self._steps: dict[UUID, tuple[Breaker, Step]] = {}
+        self._root_of: dict[UUID, UUID] = {}
+        self._members: dict[UUID, set[UUID]] = {}
+        self._lock = threading.RLock()
 
-    # run boundaries ----------------------------------------------------------
+    @property
+    def last_breaker(self) -> Breaker | None:
+        return self._runs.last
 
-    def on_chain_start(self, serialized: Any, inputs: Any, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+    # run bookkeeping --------------------------------------------------------
+
+    def _enter(self, run_id: UUID, parent_run_id: UUID | None) -> Breaker:
+        """Record a run that just started; return its root run's breaker."""
+        with self._lock:
+            if parent_run_id is None:
+                root = run_id
+            else:
+                root = self._root_of.get(parent_run_id, parent_run_id)
+            self._root_of[run_id] = root
+            self._members.setdefault(root, set()).add(run_id)
+        return self._runs.for_key(root)
+
+    def _of(self, run_id: UUID) -> Breaker:
+        with self._lock:
+            root = self._root_of.get(run_id, run_id)
+        return self._runs.for_key(root)
+
+    def _leave(self, run_id: UUID, parent_run_id: UUID | None) -> None:
         if parent_run_id is not None:
             return
         with self._lock:
-            first = not self._roots
-            self._roots.add(run_id)
-        if first and self.reset_each_run:
-            self.breaker.new_run()
+            for member in self._members.pop(run_id, ()):
+                self._root_of.pop(member, None)
+                self._steps.pop(member, None)
+            self._root_of.pop(run_id, None)
+        self._runs.drop_key(run_id)
 
-    def _root_done(self, run_id: UUID, parent_run_id: UUID | None) -> None:
-        if parent_run_id is None:
-            with self._lock:
-                self._roots.discard(run_id)
+    def on_chain_start(self, serialized: Any, inputs: Any, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+        self._enter(run_id, parent_run_id)
 
     def on_chain_end(self, outputs: Any, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
-        self._root_done(run_id, parent_run_id)
+        self._leave(run_id, parent_run_id)
 
     def on_chain_error(self, error: BaseException, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
-        self._root_done(run_id, parent_run_id)
+        self._leave(run_id, parent_run_id)
 
     # model calls -----------------------------------------------------------
 
-    def on_chat_model_start(self, serialized: Any, messages: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        self.breaker.check()
+    def on_chat_model_start(self, serialized: Any, messages: Any, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+        self._enter(run_id, parent_run_id).check()
 
-    def on_llm_start(self, serialized: Any, prompts: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        self.breaker.check()
+    def on_llm_start(self, serialized: Any, prompts: Any, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+        self._enter(run_id, parent_run_id).check()
 
-    def on_llm_end(self, response: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        tin, tout = _usage_from_result(response)
-        if tin is None and tout is None:
-            self.breaker.check()
-            return
-        self.breaker.record_usage(input_tokens=tin, output_tokens=tout)
+    def on_llm_end(self, response: Any, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+        breaker = self._of(run_id)
+        try:
+            tin, tout = _usage_from_result(response)
+            if tin is None and tout is None:
+                breaker.check()
+                return
+            breaker.record_usage(input_tokens=tin, output_tokens=tout)
+        finally:
+            self._leave(run_id, parent_run_id)
+
+    def on_llm_error(self, error: BaseException, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
+        self._leave(run_id, parent_run_id)
 
     # tool calls ------------------------------------------------------------
 
@@ -138,24 +166,32 @@ class LoopBreakerCallback(BaseCallbackHandler):
         input_str: str,
         *,
         run_id: UUID,
+        parent_run_id: UUID | None = None,
         inputs: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
+        breaker = self._enter(run_id, parent_run_id)
         name = kwargs.get("name") or (serialized or {}).get("name") or "tool"
         args = inputs if inputs is not None else input_str
-        step = self.breaker.step(name, args)
+        try:
+            step = breaker.step(name, args)
+        except Exception:
+            self._leave(run_id, parent_run_id)
+            raise
         with self._lock:
-            self._steps[run_id] = step
+            self._steps[run_id] = (breaker, step)
 
-    def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
+    def on_tool_end(self, output: Any, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
         with self._lock:
-            step = self._steps.pop(run_id, None)
-        if step is not None:
+            entry = self._steps.pop(run_id, None)
+        if entry is not None:
             # ToolNode returns a ToolMessage; compare its content, not its id.
-            self.breaker.record_result(getattr(output, "content", output), step)
+            entry[0].record_result(getattr(output, "content", output), entry[1])
+        self._leave(run_id, parent_run_id)
 
-    def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+    def on_tool_error(self, error: BaseException, *, run_id: UUID, parent_run_id: UUID | None = None, **kwargs: Any) -> None:
         with self._lock:
-            step = self._steps.pop(run_id, None)
-        if step is not None:
-            self.breaker.record_result(f"error: {type(error).__name__}: {error}", step)
+            entry = self._steps.pop(run_id, None)
+        if entry is not None:
+            entry[0].record_result(f"error: {type(error).__name__}: {error}", entry[1])
+        self._leave(run_id, parent_run_id)

@@ -151,7 +151,9 @@ def _generic_events(obj: dict[str, Any], where: str) -> Iterator[Event]:
             cost=_num(obj, "cost", where),
         )
     if "tool" in obj:
-        yield Event("tool", t=t, tool=str(obj["tool"]), args=obj.get("args"), call_id=obj.get("id"))
+        if not isinstance(obj["tool"], str) or not obj["tool"]:
+            raise TraceError(f"{where}: tool must be a non-empty string, got {json.dumps(obj['tool'], default=str)[:40]}")
+        yield Event("tool", t=t, tool=obj["tool"], args=obj.get("args"), call_id=obj.get("id"))
         if "result" in obj:
             yield Event("result", t=t, call_id=obj.get("id"), result=obj["result"])
 
@@ -177,13 +179,21 @@ def read_events(lines: Iterable[str], fmt: str = "auto") -> tuple[list[Event], s
         raise TraceError(f"unknown format {fmt!r} (use auto, claude or generic)")
     objs: list[tuple[int, dict[str, Any]]] = []
     warnings: list[str] = []
+    lines = list(lines)
+    last = max((n for n, line in enumerate(lines, 1) if line.strip()), default=0)
     for n, line in enumerate(lines, 1):
-        line = line.strip()
+        line = line.strip().lstrip("\ufeff")
         if not line:
             continue
         try:
             obj = json.loads(line)
         except (ValueError, RecursionError):
+            if n == last and objs:
+                # A cut-off last line usually means a trace that's still being
+                # written or got truncated: don't call a partial run clean.
+                err = TraceError(f"line {n}: the last line isn't valid JSON (truncated trace?)")
+                err.warnings = warnings
+                raise err
             warnings.append(f"line {n}: not JSON, skipped")
             continue
         if not isinstance(obj, dict):

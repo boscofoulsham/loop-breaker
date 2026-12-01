@@ -39,12 +39,12 @@ def test_toy_agent_that_loops_forever_is_stopped_with_the_right_report():
     assert isinstance(trip, LoopDetected)
     r = trip.report
     assert r.reason == "repeat"
-    assert r.steps == 6  # turns 1-6 ran, turn 7 was blocked
-    assert r.blocked.tool == "search" and r.blocked.index == 7
-    assert [s.index for s in r.recent] == [1, 2, 3, 4, 5, 6]
+    assert r.steps == 7  # turns 1-7 ran, turn 8 was blocked
+    assert r.blocked.tool == "search" and r.blocked.index == 8
+    assert [s.index for s in r.recent] == [1, 2, 3, 4, 5, 6, 7]
     assert all(s.result == "no results" for s in r.recent)
     assert r.tokens > 0
-    assert len(lines) == 7
+    assert len(lines) == 8
 
 
 def test_toy_agent_hits_the_step_budget_when_loop_detection_is_off():
@@ -73,7 +73,7 @@ def test_cli_demo():
     p = run_cli("demo")
     assert p.returncode == 0, p.stderr
     assert "turn 1: model asks for search('weather in Paris')" in p.stdout
-    assert "loop-breaker stopped [toy-agent]: search was called 5 times with near-identical arguments" in p.stdout
+    assert "loop-breaker stopped [toy-agent]: search was called 6 times with near-identical arguments" in p.stdout
     assert "blocked  search" in p.stdout
 
 
@@ -86,10 +86,10 @@ def test_cli_replay_claude_stream_json_finds_the_test_loop():
     p = run_cli("replay", str(EXAMPLE))
     assert p.returncode == 2, p.stderr
     assert "replayed claude trace: 18 tool calls in file" in p.stdout
-    assert "would have stopped before tool call 12 of 18" in p.stdout
-    # the Edit results changed once ("updated", then "not found"), so the
-    # repeat that stops it is the 4th identical failing test run
-    assert "Bash was called 5 times with the same arguments in the last 9 steps and got the same result each time" in p.stdout
+    assert "would have stopped before tool call 15 of 18" in p.stdout
+    # Edit #1 got "updated"; the first test run in between was new, so the
+    # count starts at Edit #2 ("not found" from then on)
+    assert "Edit was called 6 times with the same arguments in the last 11 steps and got the same result each time" in p.stdout
 
 
 def test_cli_replay_json_output():
@@ -97,10 +97,10 @@ def test_cli_replay_json_output():
     assert p.returncode == 2
     d = json.loads(p.stdout)
     assert d["reason"] == "repeat" and d["format"] == "claude"
-    assert d["steps"] == 11 and d["blocked"]["tool"] == "Bash"
+    assert d["steps"] == 14 and d["blocked"]["tool"] == "Edit"
     # the parallel Read + Grep share one message id: usage is counted once.
-    # The 5th Bash was requested (its model call is counted) but blocked.
-    assert d["input_tokens"] == 2400 + sum(2600 + 300 * i for i in range(5)) + sum(2800 + 300 * i for i in range(5))
+    # The 7th Edit was requested (its model call is counted) but blocked.
+    assert d["input_tokens"] == 2400 + sum(2600 + 300 * i for i in range(7)) + sum(2800 + 300 * i for i in range(6))
 
 
 def test_cli_replay_claude_time_budget_uses_timestamps():
@@ -131,9 +131,9 @@ def test_cli_replay_generic_trace_no_progress():
 
 
 def test_cli_replay_from_stdin():
-    data = "\n".join(json.dumps({"tool": "ping", "args": {}}) for _ in range(6))
+    data = "\n".join(json.dumps({"tool": "ping", "args": {}}) for _ in range(7))
     p = run_cli("replay", "-", stdin=data)
-    assert p.returncode == 2 and "ping was called 5 times" in p.stdout
+    assert p.returncode == 2 and "ping was called 6 times" in p.stdout
 
 
 def test_cli_replay_missing_file_and_bad_limits():
@@ -174,7 +174,7 @@ def test_unknown_format_raises():
 def test_cli_replay_example_flag_works_without_a_clone():
     p = run_cli("replay", "--example")
     assert p.returncode == 2
-    assert "would have stopped before tool call 12 of 18" in p.stdout
+    assert "would have stopped before tool call 15 of 18" in p.stdout
     assert run_cli("replay").returncode == 1
     assert run_cli("replay", str(EXAMPLE), "--example").returncode == 1
 
@@ -188,3 +188,16 @@ def test_cli_replay_rejects_garbage_loudly(tmp_path):
     f.write_text('{"tool": "a", "cost": "lots"}\n', encoding="utf-8")
     p = run_cli("replay", str(f))
     assert p.returncode == 1 and "cost must be a number" in p.stderr and "Traceback" not in p.stderr
+
+
+def test_cli_replay_bom_truncated_and_bad_tool_names(tmp_path):
+    line = '{"tool": "search", "args": {"q": "x"}, "result": "none"}\n'
+    f = tmp_path / "bom.jsonl"
+    f.write_bytes(b"\xef\xbb\xbf" + (line * 6).encode())
+    assert run_cli("replay", str(f)).returncode == 2
+    f.write_text(line * 3 + '{"tool": "sear', encoding="utf-8")
+    p = run_cli("replay", str(f))
+    assert p.returncode == 1 and "truncated" in p.stderr
+    f.write_text('{"tool": 123}\n', encoding="utf-8")
+    p = run_cli("replay", str(f))
+    assert p.returncode == 1 and "tool must be a non-empty string" in p.stderr

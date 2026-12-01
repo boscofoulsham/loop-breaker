@@ -68,8 +68,10 @@ def test_negative_and_float_tokens_are_clamped(tmp_path):
 
 
 def test_null_and_object_tool_names_do_not_crash(tmp_path):
+    # builder (round 2, review2 low 3): a tool name that isn't a string is now
+    # an error (exit 1) instead of a call named "None"
     r = replay(tmp_path, '{"tool": null, "args": null}\n{"tool": {"x": 1}, "args": [1, 2]}\n')
-    assert r.returncode == 0 and "Traceback" not in r.stderr
+    assert r.returncode == 1 and "Traceback" not in r.stderr and "tool must be a non-empty string" in r.stderr
 
 
 def test_claude_lines_with_wrong_shapes_do_not_crash(tmp_path):

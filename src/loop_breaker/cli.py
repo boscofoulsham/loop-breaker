@@ -27,7 +27,7 @@ def _limit_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--max-tokens", type=int, help="input + output tokens allowed")
     g.add_argument("--max-cost-usd", type=float, help="spend allowed in USD")
     g.add_argument("--loop-window", type=int, default=20, help="recent calls compared (default 20)")
-    g.add_argument("--loop-threshold", type=int, default=5, help="similar calls that count as a loop (default 5, 0 = off)")
+    g.add_argument("--loop-threshold", type=int, default=6, help="similar calls that count as a loop (default 6, 0 = off)")
     g.add_argument("--similarity", type=float, default=0.85, help="0-1, how alike args must be (default 0.85)")
     g.add_argument("--no-progress-steps", type=int, help="stop after N steps with no new results")
     g.add_argument("--exclude-tool", action="append", default=[], metavar="NAME", help="never treat NAME as a loop (repeatable)")
@@ -78,7 +78,8 @@ def _cmd_replay(a: argparse.Namespace) -> int:
         if a.file == "-":
             lines = sys.stdin.read().splitlines()
         else:
-            with open(a.file, encoding="utf-8") as fh:
+            # utf-8-sig: Windows PowerShell 5.1 writes a BOM with -Encoding utf8
+            with open(a.file, encoding="utf-8-sig") as fh:
                 lines = fh.read().splitlines()
     except OSError as e:
         print(f"loop-breaker: can't read {a.file}: {e.strerror or e}", file=sys.stderr)

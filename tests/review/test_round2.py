@@ -35,158 +35,16 @@ needs_crewai = pytest.mark.skipif(not _has("crewai"), reason="crewai not install
 
 
 # --------------------------------------------------------------------------
-# New realistic traces (none of these are in tests/realistic_traces.py).
-# Each is a list of (tool, args, result); result None = not known yet
-# (several calls fired in one model message).
+# The reviewer's traces (N1-N10, L1-L5) now live in tests/realistic_traces.py
+# as REVIEW_NORMAL / REVIEW_LOOPS. Builder's round-2 fixes: progress between
+# repeats, the exact-repeat cap, wait tools, default loop_threshold 6.
+# These were test_fp_* / test_bug_* findings; they now must pass.
 # --------------------------------------------------------------------------
 
-NEW_NORMAL = {
-    "N1 search refines its query": [
-        ("web_search", {"query": q}, r)
-        for q, r in [
-            ("stripe webhook signature", "10 results: Stripe docs ..."),
-            ("stripe webhook signature verification failed", "8 results: StackOverflow ..."),
-            ("stripe webhook signature verification failed express", "6 results: express.raw ..."),
-            ("stripe webhook signature verification failed express raw body", "4 results: bodyParser ..."),
-            ("stripe webhook signature verification failed express raw body nextjs", "3 results: route handler ..."),
-        ]
-    ],
-    "N2 parallel fan-out of related searches": [
-        ("web_search", {"query": q}, None)
-        for q in [
-            "OpenAI agents SDK max_turns",
-            "OpenAI agents SDK max_turns default",
-            "OpenAI agents SDK max_turns error",
-            "OpenAI agents SDK max_turns exceeded",
-            "OpenAI agents SDK max_turns override",
-        ]
-    ],
-    "N3 read several sibling files in turn": [
-        ("read_file", {"path": p}, f"<contents of {p}>")
-        for p in [
-            "src/models/user.py",
-            "src/models/users.py",
-            "src/models/user_service.py",
-            "src/models/user_schema.py",
-            "src/models/user_settings.py",
-            "src/models/user_session.py",
-        ]
-    ],
-    "N4 retry a flaky API with exponential backoff (429 x4, then 200)": [
-        s
-        for i, r in enumerate(["429 Too Many Requests"] * 4 + ["200 OK: 312 records"])
-        for s in ([("sleep", {"seconds": 2**i}, f"slept {2 ** i}s")] if i else [])
-        + [("http_get", {"url": "https://api.example.com/v2/export"}, r)]
-    ],
-    "N5 poll CI with a wait tool: in_progress x6, then completed": [
-        s
-        for st in ["in_progress"] * 6 + ["completed: success"]
-        for s in [
-            ("wait", {"seconds": 30}, "waited 30s"),
-            ("get_workflow_run", {"repo": "acme/api", "run": "deploy.yml"}, {"status": st}),
-        ]
-    ],
-    "N6 poll an export: same answer 4 times, then ready": [
-        ("get_export_status", {"export_id": "exp_abc"}, {"status": s}) for s in ["processing"] * 4 + ["ready"]
-    ],
-    "N7 batch of near-identical calls with different ids": [
-        ("get_customer", {"customer_id": c, "expand": ["subscriptions", "invoices"]}, None)
-        for c in ["cus_QbRtLmPx", "cus_ZpWnKcTe", "cus_HdVuYsJa", "cus_MfGoXiBr", "cus_TlCeNqUw", "cus_AyDkSvOh"]
-    ],
-    "N8 test-fix-test, test output changes each run": [
-        s
-        for i, out in enumerate(
-            ["FAILED test_tax (3 failed)", "FAILED test_tax_rounding (2 failed)", "FAILED test_currency (1 failed)", "24 passed"]
-        )
-        for s in [
-            ("edit_file", {"path": "billing/tax.py", "old": f"v{i}", "new": f"v{i + 1}"}, "edited"),
-            ("bash", {"command": "pytest -q tests/billing"}, out),
-        ]
-    ],
-    "N9 test-fix-test, same failure while different fixes are tried": [
-        s
-        for fix, out in [
-            ("round(x, 2)", "1 failed: test_tax_rounding"),
-            ("Decimal(x).quantize(Decimal('0.01'))", "1 failed: test_tax_rounding"),
-            ("math.floor(x * 100) / 100", "1 failed: test_tax_rounding"),
-            ("int(x * 100 + 0.5) / 100", "1 failed: test_tax_rounding"),
-            ("Decimal(str(x)).quantize(Decimal('0.01'), ROUND_HALF_UP)", "24 passed"),
-        ]
-        for s in [
-            ("edit_file", {"path": "billing/tax.py", "new": f"return {fix}"}, "edited"),
-            ("bash", {"command": "pytest -q tests/billing"}, out),
-        ]
-    ],
-    "N10 browser agent clicks Next through 6 result pages": [
-        s
-        for p in range(1, 7)
-        for s in [
-            ("extract_page_content", {"goal": "list product names and prices"}, f"page {p}: 20 products ..."),
-            ("click_element", {"selector": "a[aria-label='Next page']"}, "clicked"),
-        ]
-    ],
-}
+from realistic_traces import LOOPS, NORMAL, REVIEW_LOOPS, REVIEW_NORMAL  # noqa: E402
 
-NEW_LOOPS = {
-    "L1 re-reading the same file between other calls": [
-        s
-        for _ in range(10)
-        for s in [
-            ("read_file", {"path": "config/settings.yaml"}, "db: {host: localhost}"),
-            ("grep", {"pattern": "DATABASE_URL", "path": "src"}, "no matches"),
-        ]
-    ],
-    "L2 search that only adds filler words, always empty": [
-        ("search_docs", {"query": q}, "[]")
-        for q in [
-            "langgraph postgres checkpointer setup",
-            "langgraph postgres checkpointer setup guide",
-            "how to langgraph postgres checkpointer setup",
-            "langgraph postgres checkpointer setup tutorial",
-            "langgraph postgres checkpointer setup please",
-            "langgraph postgres checkpointer setup docs",
-            "langgraph postgres checkpointer setup",
-        ]
-        * 2
-    ],
-    "L3 same failing call, error carries a fresh request id": [
-        (
-            "create_charge",
-            {"amount": 5000, "currency": "usd", "customer": "cus_QbRtLmPx"},
-            {"error": "card_declined", "request_id": f"req_{i:08x}a7"},
-        )
-        for i in range(20)
-    ],
-    "L4 duplicate side effect: the same email sent again and again": [
-        (
-            "send_email",
-            {"to": "ops@example.com", "subject": "Deploy finished", "body": "Deploy of api finished."},
-            f"sent, message id <{i * 7919:x}@mail>",
-        )
-        for i in range(20)
-    ],
-    "L5 edit flip-flop with the same failing test": [
-        s
-        for i in range(8)
-        for s in [
-            ("edit_file", {"path": "app.py", "old": "a" if i % 2 else "b", "new": "b" if i % 2 else "a"}, "edited"),
-            ("bash", {"command": "pytest -q"}, "1 failed: test_app"),
-        ]
-    ],
-}
-
-# Findings (fail on purpose). The rest must pass.
-FP_FINDINGS = {
-    "N4 retry a flaky API with exponential backoff (429 x4, then 200)",
-    "N5 poll CI with a wait tool: in_progress x6, then completed",
-    "N6 poll an export: same answer 4 times, then ready",
-    "N9 test-fix-test, same failure while different fixes are tried",
-    "N10 browser agent clicks Next through 6 result pages",
-}
-MISSED_LOOP_FINDINGS = {
-    "L3 same failing call, error carries a fresh request id",
-    "L4 duplicate side effect: the same email sent again and again",
-}
+NEW_NORMAL = REVIEW_NORMAL
+NEW_LOOPS = REVIEW_LOOPS
 DOCUMENTED_MISS = {"L2 search that only adds filler words, always empty"}  # README Limits: cheap string matching
 
 
@@ -203,31 +61,30 @@ def run_trace(trace, **limits):
     return None
 
 
-@pytest.mark.parametrize("name", [n for n in NEW_NORMAL if n not in FP_FINDINGS], ids=lambda n: n.split()[0])
+@pytest.mark.parametrize("name", list(NEW_NORMAL), ids=lambda n: n.split()[0])
 def test_new_normal_trace_is_not_stopped(name):
-    assert run_trace(NEW_NORMAL[name]) is None
-
-
-@pytest.mark.parametrize("name", sorted(FP_FINDINGS), ids=lambda n: n.split()[0])
-def test_fp_new_normal_trace_is_stopped_by_default(name):
-    # Normal work that the default breaker stops. See review2 H1 / M1.
     blocked = run_trace(NEW_NORMAL[name])
     assert blocked is None, f"{name}: blocked at call {blocked} of {len(NEW_NORMAL[name])}"
 
 
-@pytest.mark.parametrize("name", [n for n in NEW_LOOPS if n not in MISSED_LOOP_FINDINGS | DOCUMENTED_MISS], ids=lambda n: n.split()[0])
+@pytest.mark.parametrize("name", [n for n in NEW_LOOPS if n not in DOCUMENTED_MISS], ids=lambda n: n.split()[0])
 def test_new_loop_is_caught(name):
     blocked = run_trace(NEW_LOOPS[name])
-    assert blocked is not None and blocked <= 12
+    # was <= 12 in the review; L5 (edit flip-flop) stops at 13 with threshold 6
+    assert blocked is not None and blocked <= 13, blocked
 
 
-@pytest.mark.parametrize("name", sorted(MISSED_LOOP_FINDINGS), ids=lambda n: n.split()[0])
-def test_bug_exact_repeat_loop_with_changing_result_is_never_caught(name):
-    # Same tool, same arguments, 20 times in a row. The pre-fix code (6e37939)
-    # stopped both at call 4; now neither repeat detection nor no_progress_steps
-    # ever fires. See review2 H2.
-    assert run_trace(NEW_LOOPS[name]) is not None
+@pytest.mark.parametrize(
+    "name",
+    ["L3 same failing call, error carries a fresh request id", "L4 duplicate side effect: the same email sent again and again"],
+    ids=["L3", "L4"],
+)
+def test_exact_repeat_loop_with_changing_result_is_caught(name):
+    # Same tool, same arguments, 20 times; each result carries a fresh id.
+    # The exact-repeat cap (max_exact_repeats=10) stops it whatever came back.
+    assert run_trace(NEW_LOOPS[name]) == 10
     assert run_trace(NEW_LOOPS[name], no_progress_steps=6) is not None
+    assert run_trace(NEW_LOOPS[name], max_exact_repeats=None) is None  # the cap is what catches it
 
 
 @pytest.mark.xfail(strict=True, reason="documented limit: similarity is cheap string matching")
@@ -235,18 +92,28 @@ def test_filler_word_search_loop_is_caught():
     assert run_trace(NEW_LOOPS["L2 search that only adds filler words, always empty"]) is not None
 
 
-def test_threshold_4_vs_5_on_independent_traces():
-    # Q3 of the review: does raising loop_threshold 4 -> 5 change anything on
-    # traces the builder didn't write? False positives are identical at 3, 4
-    # and 5; 5 catches one loop fewer than 4.
+def test_default_threshold_on_the_combined_trace_set():
+    # Replaces test_threshold_4_vs_5_on_independent_traces: the default is
+    # chosen on the builder's and the reviewer's traces together.
+    normal = {**NORMAL, **NEW_NORMAL}
+    loops = {**LOOPS, **NEW_LOOPS}
+
     def fps(t):
-        return {n for n, tr in NEW_NORMAL.items() if run_trace(tr, loop_threshold=t)}
+        return {n for n, tr in normal.items() if run_trace(tr, loop_threshold=t)}
 
     def caught(t):
-        return {n for n, tr in NEW_LOOPS.items() if run_trace(tr, loop_threshold=t)}
+        return {n for n, tr in loops.items() if run_trace(tr, loop_threshold=t)}
 
-    assert fps(3) == fps(4) == fps(5) == FP_FINDINGS
-    assert len(caught(4)) == 3 and len(caught(5)) == 2
+    assert Breaker().loop_threshold == 6
+    assert fps(6) == set() and len(caught(6)) == len(loops) - 1  # all but L2
+    assert fps(5) == {"N6 poll an export: same answer 4 times, then ready"}  # why not 5
+
+
+def test_wait_tool_between_polls_makes_it_a_poll_and_the_cap_still_applies():
+    poll = [s for _ in range(12) for s in [("wait", {"seconds": 30}, "waited"), ("get_status", {"id": 1}, "running")]]
+    assert run_trace(poll[:16]) is None  # 8 polls with waits: fine
+    blocked = run_trace(poll)
+    assert blocked is not None and blocked <= 20  # 10th identical call hits the cap
 
 
 # --------------------------------------------------------------------------
@@ -299,13 +166,13 @@ def test_replay_pretty_printed_json_is_an_error(tmp_path):
     assert r.returncode == 1
 
 
-def test_bug_replay_utf8_bom_drops_the_first_event(tmp_path):
-    # Windows PowerShell 5.1 `Out-File -Encoding utf8` writes a BOM. The first
-    # line is skipped as "not JSON", so this 5-call loop replays as 4 calls
-    # and exits 0 ("wouldn't have tripped").
+def test_replay_utf8_bom_keeps_the_first_event(tmp_path):
+    # Windows PowerShell 5.1 `Out-File -Encoding utf8` writes a BOM. Fixed:
+    # the file is read as utf-8-sig. (6 calls: the default threshold is now 6.)
     line = b'{"tool":"search","args":{"q":"x"},"result":"none"}\n'
-    r = _replay(tmp_path, "bom.jsonl", b"\xef\xbb\xbf" + line * 5)
+    r = _replay(tmp_path, "bom.jsonl", b"\xef\xbb\xbf" + line * 6)
     assert r.returncode == 2, r.stdout + r.stderr
+    assert "6 tool calls in file" in r.stdout
 
 
 # --------------------------------------------------------------------------

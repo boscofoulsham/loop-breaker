@@ -253,12 +253,14 @@ def test_bug_cost_exactly_at_limit_trips_due_to_float_sum():
 
 
 def test_loop_threshold_boundary_and_window_edge():
-    b = Breaker(loop_window=5, loop_threshold=3)
+    # builder (round 2): fillers repeat one call, so they aren't progress;
+    # a new filler call would now reset the count by design
+    b = Breaker(loop_window=5, loop_threshold=3, exclude_tools=["filler"])
     b.step("a", 1)
     for i in range(3):
-        b.step("filler", i)
+        b.step("filler", 0)
     b.step("a", 1)  # 2 in window of 5
-    b.step("filler", 9)
+    b.step("filler", 0)
     # the first ("a",1) is now 6 steps back, outside a 5-step window
     b.step("a", 1)
     assert b.tripped is None

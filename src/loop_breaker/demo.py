@@ -15,15 +15,18 @@ QUERIES = [
     "weather in Paris",
     "Paris weather forecast",
     "Weather in Paris",
-    "paris weather today",
     "weather in Paris?",
     "weather in  paris",
+    "WEATHER IN PARIS",
 ]
 
 
 def scripted_model() -> Iterator[tuple[str, dict[str, str]]]:
-    """Yields (tool, args) forever, like a model stuck on one idea."""
-    for q in itertools.cycle(QUERIES):
+    """Yields (tool, args) forever, like a model stuck on one idea: two
+    different searches, then the first one again and again in other words."""
+    yield "search", {"query": QUERIES[0]}
+    yield "search", {"query": QUERIES[1]}
+    for q in itertools.cycle(QUERIES[2:] + QUERIES[:1]):
         yield "search", {"query": q}
 
 

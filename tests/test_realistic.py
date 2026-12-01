@@ -14,10 +14,10 @@ def test_normal_behaviour_is_not_stopped_by_default(name):
 def test_loops_are_stopped_by_default(name):
     blocked = run(LOOPS[name])
     assert blocked is not None
-    assert blocked <= 9  # never more than 8 wasted calls with the defaults
+    assert blocked <= 13  # alternating cycles take two calls per counted repeat
 
 
-def test_default_threshold_is_the_lowest_with_no_false_positives():
-    lines = table().splitlines()
-    assert "| 5 (default) | 0 of" in table()
-    assert any(line.startswith("| 4 |") and "| 0 of" not in line.split("|")[2] for line in lines)
+def test_default_threshold_is_the_lowest_with_no_false_positives_on_both_sets():
+    rows = {line.split("|")[1].strip(): [c.strip() for c in line.split("|")[2:-1]] for line in table().splitlines()[2:]}
+    assert rows["6 (default)"][:3] == ["0", "0", "0"] and rows["6 (default)"][3] == "10"
+    assert rows["5"][2] != "0"

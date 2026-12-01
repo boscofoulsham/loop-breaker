@@ -19,23 +19,23 @@ class FakeClock:
 # ----------------------------------------------------------------- repeats
 
 
-def test_fifth_identical_call_is_blocked_by_default():
+def test_sixth_identical_call_is_blocked_by_default():
     b = Breaker()
-    for _ in range(4):
+    for _ in range(5):
         b.step("search", {"query": "weather in Paris"})
     with pytest.raises(LoopDetected) as ei:
         b.step("search", {"query": "weather in Paris"})
     trip = ei.value
     assert trip.reason == "repeat"
-    assert trip.report.steps == 4
+    assert trip.report.steps == 5
     assert trip.report.blocked.tool == "search"
-    assert "search was called 5 times with the same arguments" in str(trip)
-    assert b.steps == 4
+    assert "search was called 6 times with the same arguments" in str(trip)
+    assert b.steps == 5
 
 
-def test_four_identical_calls_are_fine():
+def test_five_identical_calls_are_fine():
     b = Breaker()
-    for _ in range(4):
+    for _ in range(5):
         b.step("search", {"query": "x"})
     assert b.tripped is None
 
@@ -80,18 +80,24 @@ def test_similarity_one_means_exact_only():
     b = Breaker(similarity=1.0, loop_threshold=4)
     for suffix in ["", "!", "?", ".", ";", ","]:
         b.step("search", {"query": "weather in paris" + suffix})
-    assert b.tripped is None
-    b.step("search", {"query": "weather in paris"})
-    b.step("search", {"query": "weather in paris"})
+    assert b.tripped is None  # exact only: these are 6 different calls
+    b.reset()
+    for _ in range(3):
+        b.step("search", {"query": "weather in paris"})
     with pytest.raises(LoopDetected):
         b.step("search", {"query": "weather in paris"})
 
 
-def test_loop_threshold_none_turns_repeat_detection_off():
-    b = Breaker(loop_threshold=None)
+def test_loop_threshold_none_and_no_exact_cap_turn_repeat_detection_off():
+    b = Breaker(loop_threshold=None, max_exact_repeats=None)
     for _ in range(50):
         b.step("poll", {})
     assert b.steps == 50
+    b = Breaker(loop_threshold=None)  # the exact-repeat cap still applies
+    with pytest.raises(LoopDetected) as ei:
+        for _ in range(50):
+            b.step("poll", {})
+    assert ei.value.report.steps == 9 and "exactly the same arguments" in ei.value.report.message
 
 
 def test_repeats_outside_the_window_do_not_count():
@@ -116,8 +122,10 @@ def test_alternating_cycle_is_caught():
         for _ in range(10):
             b.step("read", {"path": "a.py"})
             b.step("write", {"path": "a.py", "text": "x = 1"})
-    assert ei.value.report.blocked.tool == "read"
-    assert b.steps == 4
+    # the first read/write pair is new; after that nothing new happens, so
+    # write #3 is the third write with nothing new in between
+    assert ei.value.report.blocked.tool == "write"
+    assert b.steps == 5
 
 
 def test_exclude_tools_never_loops_but_counts_steps():
@@ -548,13 +556,13 @@ def test_same_call_with_the_same_result_is_a_loop():
     with pytest.raises(LoopDetected) as ei:
         for _ in range(10):
             b.record_result({"status": "pending"}, b.step("get_job_status", {"job_id": "j1"}))
-    assert ei.value.report.steps == 4
+    assert ei.value.report.steps == 5
     assert "got the same result each time" in ei.value.report.message
 
 
 def test_without_results_repeats_are_judged_on_arguments_alone():
     b = Breaker()
-    for _ in range(4):
+    for _ in range(5):
         b.step("get_job_status", {"job_id": "j1"})
     with pytest.raises(LoopDetected) as ei:
         b.step("get_job_status", {"job_id": "j1"})
