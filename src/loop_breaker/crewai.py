@@ -4,11 +4,11 @@
     from loop_breaker.crewai import guard
 
     breaker = Breaker(max_steps=30, max_seconds=600)
-    with guard(breaker):
+    with guard(breaker) as hooks:
         try:
             crew.kickoff()
         except Exception as exc:
-            trip = find_trip(exc) or breaker.tripped
+            trip = find_trip(exc)  # or hooks.last_breaker.tripped
             ...
 
 API this relies on (checked against crewai 1.15.47):

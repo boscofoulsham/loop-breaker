@@ -61,6 +61,7 @@ packages = ["src/loop_breaker"]
 
 [tool.hatch.build.targets.sdist]
 include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml", "demo.tape", "ci"]
+exclude = ["tests/review"]  # the independent reviews' adversarial tests stay in the repo
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

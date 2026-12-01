@@ -683,3 +683,74 @@ def test_guard_applies_defaults_and_handles_async_callables():
 
     assert asyncio.run(main())[0] == "result for a"
     assert b2.report().recent[0].result == "result for a"
+
+
+# ------------------------------------------ round 2: progress, cap, waits
+
+
+def test_a_new_call_in_between_resets_the_repeat_count():
+    # the same test fails 4 times while 4 different fixes are tried
+    b = Breaker(loop_threshold=3)
+    for fix in ["a", "b", "c", "d", "e"]:
+        b.record_result("edited", b.step("edit_file", {"new": fix}))
+        b.record_result("1 failed", b.step("run_tests", {"cmd": "pytest"}))
+    assert b.tripped is None
+
+
+def test_a_new_result_in_between_resets_the_repeat_count():
+    # clicking "Next" through pages: the click is identical, the page isn't
+    b = Breaker(loop_threshold=3)
+    for p in range(8):
+        b.record_result(f"page {p}", b.step("extract", {"goal": "prices"}))
+        b.record_result("clicked", b.step("click", {"selector": "a.next"}))
+    assert b.tripped is None
+
+
+def test_repeating_the_same_pair_is_not_progress():
+    b = Breaker(loop_threshold=3)
+    with pytest.raises(LoopDetected) as ei:
+        for _ in range(10):
+            b.record_result("same", b.step("read", {"p": 1}))
+            b.record_result("no match", b.step("grep", {"q": "x"}))
+    assert "nothing new in between" in ei.value.report.message
+
+
+def test_exact_repeat_cap_ignores_changing_results():
+    b = Breaker()
+    with pytest.raises(LoopDetected) as ei:
+        for i in range(20):
+            b.record_result(f"sent, id {i}", b.step("send_email", {"to": "ops@example.com", "body": "done"}))
+    assert ei.value.report.steps == 9 and ei.value.report.blocked.index == 10
+    assert "exactly the same arguments" in ei.value.report.message
+    b = Breaker(max_exact_repeats=None)
+    for i in range(20):
+        b.record_result(f"sent, id {i}", b.step("send_email", {"to": "ops@example.com", "body": "done"}))
+    assert b.tripped is None
+
+
+def test_exact_repeat_cap_boundary():
+    b = Breaker(max_exact_repeats=3, loop_threshold=None)
+    b.step("t", 1)
+    b.step("t", 1)
+    with pytest.raises(LoopDetected):
+        b.step("t", 1)
+
+
+def test_wait_tool_turns_identical_calls_into_polls():
+    b = Breaker(loop_threshold=3)
+    for _ in range(4):
+        b.record_result("waited", b.step("sleep", {"seconds": 30}))
+        b.record_result("running", b.step("get_status", {"id": 7}))
+    assert b.tripped is None
+    b = Breaker(loop_threshold=3, wait_tools=[])  # not a wait tool any more
+    with pytest.raises(LoopDetected):
+        for _ in range(4):
+            b.record_result("waited", b.step("sleep", {"seconds": 30}))
+            b.record_result("running", b.step("get_status", {"id": 7}))
+
+
+def test_bad_max_exact_repeats():
+    with pytest.raises(ValueError):
+        Breaker(max_exact_repeats=1)
+    with pytest.raises(TypeError):
+        Breaker(wait_tools="sleep")

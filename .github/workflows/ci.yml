@@ -75,3 +75,5 @@ jobs:
         run: |
           python -m pytest ${{ matrix.test }} -v -rs -W ignore::DeprecationWarning | tee out.txt
           if grep -q SKIPPED out.txt; then echo "adapter tests were skipped"; exit 1; fi
+      - name: Round-2 review tests (other frameworks' tests skip here)
+        run: python -m pytest tests/review/test_round2.py -W ignore::DeprecationWarning
