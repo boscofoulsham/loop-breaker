@@ -1,5 +1,5 @@
 # VHS script for the README GIF: https://github.com/charmbracelet/vhs
-# Run from the repo root after `pip install -e .`:   vhs demo.tape
+# After `pip install loop-breaker` (or `pip install -e .` in a clone):   vhs demo.tape
 Output demo.gif
 
 Set Shell "bash"
@@ -16,7 +16,7 @@ Sleep 4s
 
 Type "clear"
 Enter
-Type "loop-breaker replay tests/fixtures/claude_stream.jsonl"
+Type "loop-breaker replay --example"
 Sleep 500ms
 Enter
 Sleep 6s

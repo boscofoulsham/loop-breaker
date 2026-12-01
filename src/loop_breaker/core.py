@@ -112,6 +112,7 @@ class Step:
     at_seconds: float
     _loose: str = field(repr=False)
     _fp: str = field(repr=False)
+    _lfp: str = field(repr=False, default="")
     _numbers: str = field(repr=False, default="[]")
     _words: Counter = field(repr=False, default_factory=Counter)
     _novel_call: bool = field(repr=False, default=True)
@@ -515,6 +516,7 @@ class Breaker:
                 at_seconds=self.elapsed,
                 _loose=loose_text,
                 _fp=fp,
+                _lfp=fingerprint(tool, loose_text),
                 _numbers=nums,
                 _words=wds,
                 _novel_call=fp not in self._seen_calls,
@@ -538,10 +540,11 @@ class Breaker:
         self._count(step)
 
     def _count(self, step: Step) -> None:
-        entry = self._counts.get(step._fp)
+        # grouped by loose text, so case/spacing variants of prose add up
+        entry = self._counts.get(step._lfp)
         if entry is None:
             if len(self._counts) < _SEEN_CAP:
-                self._counts[step._fp] = [1, step]
+                self._counts[step._lfp] = [1, step]
         else:
             entry[0] += 1
 
