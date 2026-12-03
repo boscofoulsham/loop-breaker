@@ -1,4 +1,4 @@
-"""Default settings against realistic traces from the builder and four
+"""Default settings against realistic traces from the builder and five
 independent reviews: no normal trace warned about, every loop caught, except
 the cases documented in README Limits."""
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from realistic_traces import SETS, run, run_warn, table
+from realistic_traces import SETS, run, run_warn, table, threshold_table
 
 NORMAL = {f"{label}: {name}": tr for label, normal, _ in SETS for name, tr in normal.items()}
 LOOPS = {f"{label}: {name}": tr for label, _, loops in SETS for name, tr in loops.items()}
@@ -54,6 +54,15 @@ TWO_STALLS = {
 # same) catches it.
 MISSED = {"review 2: L2 search that only adds filler words, always empty": 12}
 
+# Also documented in README Limits, each with its way out (None: only the
+# hard limits catch it). A call retried on its own with only a fresh
+# idempotency key is new every time; ignore_arg_keys catches it. A re-run
+# whose new id is a plain number is new every time.
+MISSED_WITH = {
+    "review 6: L42 Stripe: declined charge retried with only a fresh idempotency key": ({"ignore_arg_keys": ["idempotency_key"]}, 6),
+    "review 6: L45 gh: re-dispatch a failing deploy; new 11-digit run id each time": ({}, None),
+}
+
 
 @pytest.mark.parametrize("name", list(NORMAL))
 def test_normal_behaviour_is_never_stopped_by_default(name):
@@ -79,7 +88,14 @@ def test_documented_miss_is_caught_only_with_no_progress_steps(name):
     assert run(LOOPS[name], no_progress_steps=10) == MISSED[name]
 
 
-@pytest.mark.parametrize("name", [n for n in LOOPS if n not in MISSED])
+@pytest.mark.parametrize("name", list(MISSED_WITH))
+def test_documented_miss_and_its_way_out(name):
+    assert run(LOOPS[name]) is None
+    limits, caught = MISSED_WITH[name]
+    assert run(LOOPS[name], **limits) == caught
+
+
+@pytest.mark.parametrize("name", [n for n in LOOPS if n not in MISSED and n not in MISSED_WITH])
 def test_loops_are_warned_about_by_default_and_stopped_in_stop_mode(name):
     blocked = run(LOOPS[name])
     assert blocked is not None
@@ -93,7 +109,14 @@ def test_loops_are_warned_about_by_default_and_stopped_in_stop_mode(name):
 
 def test_table_matches_the_individual_runs():
     rows = {line.split("|")[1].strip(): [c.strip() for c in line.split("|")[2:-1]] for line in table().splitlines()[2:]}
-    assert rows["**all**"][:4] == [str(len(NORMAL)), str(len(DOCUMENTED)), str(len(LOOPS)), str(len(LOOPS) - len(MISSED))]
+    assert rows["**all**"][:4] == [str(len(NORMAL)), str(len(DOCUMENTED)), str(len(LOOPS)), str(len(LOOPS) - len(MISSED) - len(MISSED_WITH))]
+
+
+def test_readme_tables_are_the_generated_ones():
+    # The README's numbers come from running the traces; this keeps them in step.
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert table() in readme
+    assert threshold_table() in readme
 
 
 @pytest.mark.parametrize("name", list(NORMAL) + list(LOOPS))
@@ -139,3 +162,20 @@ def test_review5_traces_are_an_exact_copy_of_the_review_file():
 
     assert REVIEW5_NORMAL == mod.NORMAL5
     assert REVIEW5_LOOPS == mod.LOOPS5
+
+
+def test_review6_traces_are_an_exact_copy_of_the_review_file():
+    path = Path(__file__).parent / "review" / "test_round6.py"
+    if not path.exists():  # the sdist leaves tests/review out
+        pytest.skip("tests/review not present")
+    sys.path.insert(0, str(path.parent))  # it imports its round-4 harness
+    try:
+        spec = importlib.util.spec_from_file_location("review_round6_copy_check", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path.remove(str(path.parent))
+    from realistic_traces import REVIEW6_LOOPS, REVIEW6_NORMAL
+
+    assert REVIEW6_NORMAL == mod.NORMAL6
+    assert REVIEW6_LOOPS == mod.LOOPS6

@@ -5,7 +5,7 @@ README (run ``python tests/realistic_traces.py`` to regenerate it).
 NORMAL / LOOPS were written by the builder. REVIEW_NORMAL / REVIEW_LOOPS
 (N1-N10, L1-L5) were written by an independent reviewer who hadn't seen the
 detection rules' tuning; the default is chosen on both sets together.
-REVIEW3_*, REVIEW4_* and REVIEW5_* come from later independent reviews, BUILDER3_* from
+REVIEW3_* to REVIEW6_* come from later independent reviews, BUILDER3_* from
 the builder after the round-3 redesign.
 
 Each trace is a list of (tool, args, result) in call order. ``result`` None
@@ -789,6 +789,180 @@ REVIEW5_LOOPS: dict[str, Trace] = {
 }
 
 
+# --------------------------------------------------------------------------
+# Review 6 (N41-N45, L41-L45): an exact copy of tests/review/test_round6.py's
+# traces, checked by tests/test_realistic.py. The shared generator below is
+# seeded and called in the same order as the review file's.
+# --------------------------------------------------------------------------
+
+_rng6 = random.Random(606)
+
+
+def _r6_uuid():
+    return str(uuid.UUID(int=_rng6.getrandbits(128), version=4))
+
+
+def _r6_hex16():
+    return "18c%013x" % _rng6.getrandbits(52)
+
+
+# --------------------------------------------------------------------------
+# Normal traces
+# --------------------------------------------------------------------------
+
+
+def _r6_n41_linear_triage(n=8):
+    # Triage agent closes 8 stale issues. Before each move it re-reads the
+    # team's workflow states to find the "Canceled" state id (a habit of
+    # per-item tool procedures), then moves the issue. Linear ids are UUIDs and
+    # the MCP tool answers {"success": true}. This is the README's documented
+    # limit: the same call before each item, items differ only by an id.
+    ids = [_r6_uuid() for _ in range(n)]
+    canceled = _r6_uuid()
+    out = [("linear_search_issues", {"teamKey": "PLAT", "query": "stale", "state": "Backlog"},
+            {"issues": [{"id": i, "identifier": f"PLAT-{400 + k}", "title": f"Old idea {k}"} for k, i in enumerate(ids)]})]
+    states = {"states": [{"id": _r6_uuid(), "name": "Backlog"}, {"id": _r6_uuid(), "name": "Todo"}, {"id": canceled, "name": "Canceled"}]}
+    for i in ids:
+        out.append(("linear_list_workflow_states", {"teamKey": "PLAT"}, states))
+        out.append(("linear_update_issue", {"issueId": i, "stateId": canceled}, {"success": True}))
+    return out
+
+
+def _r6_n42_notion_notes(n=7):
+    # Meeting-notes agent: re-reads the database schema before each page it
+    # creates, but every page has its own title and date.
+    db = _r6_uuid()
+    schema = {"id": db, "properties": {"Name": {"type": "title"}, "Date": {"type": "date"}, "Attendees": {"type": "people"}}}
+    topics = ["Pricing review", "Hiring sync", "Q1 roadmap", "Incident 2311 retro", "Design crit", "Board prep", "Vendor renewal"]
+    out = []
+    for k in range(n):
+        out.append(("notion_retrieve_database", {"database_id": db}, schema))
+        out.append(("notion_create_page", {"parent": {"database_id": db}, "properties": {"Name": topics[k], "Date": f"2026-11-{10 + k:02d}"}},
+                    {"object": "page", "id": _r6_uuid(), "url": f"https://www.notion.so/{topics[k].replace(' ', '-')}-{_rng6.getrandbits(64):016x}"}))
+    return out
+
+
+def _r6_n43_ruff_fix():
+    # Claude Code fixes lint file by file: the same `ruff check` before each
+    # Edit, but its output shrinks each round.
+    files = ["api/routes.py", "api/models.py", "api/auth.py", "core/cache.py", "core/db.py", "cli/main.py"]
+    out = []
+    for k in range(len(files)):
+        left = files[k:]
+        report = "\n".join(f"src/{f}:{3 + j}:1: F401 [*] `os` imported but unused" for j, f in enumerate(left))
+        out.append(("Bash", {"command": "ruff check src/", "description": "Lint"}, f"{report}\nFound {len(left)} errors.\n[*] {len(left)} fixable with the `--fix` option."))
+        out.append(("Edit", {"file_path": f"/work/svc/src/{files[k]}", "old_string": "import os\n", "new_string": ""}, f"The file /work/svc/src/{files[k]} has been updated."))
+    out.append(("Bash", {"command": "ruff check src/", "description": "Lint"}, "All checks passed!"))
+    return out
+
+
+def _r6_n44_github_labels(n=9):
+    # Release bot: looks up the label, then adds it to each merged PR. The
+    # labels API answers the PR's full label list (the same each time); PRs
+    # are keyed by number, which is not masked.
+    out = []
+    label = {"id": 6312977015, "name": "release:1.8", "color": "0e8a16"}
+    for k in range(n):
+        out.append(("github_get_label", {"owner": "acme", "repo": "web", "name": "release:1.8"}, label))
+        out.append(("github_add_labels", {"owner": "acme", "repo": "web", "issue_number": 2201 + 3 * k, "labels": ["release:1.8"]}, [label]))
+    return out
+
+
+def _r6_n45_receipts(n=12):
+    # Billing agent re-reads the receipt template, then sends it to each
+    # customer (Resend-style answer: a UUID).
+    out = []
+    for k in range(n):
+        out.append(("resend_get_template", {"template": "receipt-v3"}, {"subject": "Your receipt from Brightline", "html": "<p>Hi {{name}}, thanks for your order {{order}}.</p>"}))
+        out.append(("resend_send_email", {"to": f"customer{k}@example.org", "template": "receipt-v3", "data": {"name": f"Customer {k}", "order": f"BL-{7310 + k}"}},
+                    {"id": _r6_uuid()}))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Loops
+# --------------------------------------------------------------------------
+
+
+def _r6_l41_browserbase(rounds=12):
+    # Browser agent: the page won't load, so it starts a new browser session
+    # each try (Browserbase session ids are UUIDs) and navigates again.
+    out = []
+    for _ in range(rounds):
+        sid = _r6_uuid()
+        out.append(("browserbase_create_session", {"projectId": "proj_acme", "browserSettings": {"viewport": {"width": 1280, "height": 800}}},
+                    {"id": sid, "status": "RUNNING", "region": "us-west-2"}))
+        out.append(("browserbase_navigate", {"sessionId": sid, "url": "https://portal.vendor.example/invoices"},
+                    "Error: net::ERR_CERT_DATE_INVALID at https://portal.vendor.example/invoices"))
+    return out
+
+
+def _r6_l42_lone_fresh_key(rounds=30):
+    # The same declined charge retried with only a fresh idempotency key each
+    # time, nothing in between (no re-read, no create).
+    return [
+        ("stripe_create_payment_intent",
+         {"amount": 12900, "currency": "usd", "customer": "cus_R2pLm9QxT4", "payment_method": "pm_1QbY7cKkd2", "confirm": True, "idempotency_key": _r6_uuid()},
+         {"error": {"type": "card_error", "code": "card_declined", "decline_code": "do_not_honor", "message": "Your card was declined."}})
+        for _ in range(rounds)
+    ]
+
+
+def _r6_l43_draft_attach_send(rounds=10):
+    # 3-call fresh-id round: new Gmail draft, attach the invoice, send; the
+    # attachment is over the size limit every time.
+    out = []
+    for _ in range(rounds):
+        did = "r-" + str(_rng6.randint(10**18, 9 * 10**18))
+        out.append(("gmail_create_draft", {"to": "ap@northwind.example", "subject": "Invoice INV-2291", "body": "Hi, invoice attached."},
+                    {"id": did, "message": {"id": _r6_hex16(), "threadId": _r6_hex16()}}))
+        out.append(("gmail_add_attachment", {"draft_id": did, "path": "/data/out/INV-2291.pdf"}, {"ok": True, "size": 31457280}))
+        out.append(("gmail_send_draft", {"draft_id": did}, "Error 413: Message exceeds maximum size (25 MB)"))
+    return out
+
+
+def _r6_l44_same_item_stuck(rounds=10):
+    # Looks like N41 but it's stuck on one issue: the move is rejected
+    # (archived issue), so it re-reads the states and tries again.
+    iid = _r6_uuid()
+    canceled = _r6_uuid()
+    states = {"states": [{"id": canceled, "name": "Canceled"}]}
+    out = []
+    for _ in range(rounds):
+        out.append(("linear_list_workflow_states", {"teamKey": "PLAT"}, states))
+        out.append(("linear_update_issue", {"issueId": iid, "stateId": canceled}, {"success": False, "error": "Issue is archived"}))
+    return out
+
+
+def _r6_l45_gh_rerun(rounds=8):
+    # Re-dispatches a failing deploy workflow; each run has a new 11-digit
+    # run id (a plain number, so not masked). Documented: "an answer that
+    # carries some other changing value is new every time".
+    out = []
+    for k in range(rounds):
+        rid = 12093847561 + 1733 * k
+        out.append(("Bash", {"command": "gh workflow run deploy.yml --ref main"}, "Created workflow_dispatch event for deploy.yml at main"))
+        out.append(("Bash", {"command": "gh run list --workflow deploy.yml --limit 1 --json databaseId"}, f'[{{"databaseId":{rid}}}]'))
+        out.append(("Bash", {"command": f"gh run watch {rid} --exit-status"}, "X main deploy · %d\nTriggered via workflow_dispatch\n\nX deploy in 41s\n  X Push image: denied: requested access to the resource is denied\n\nProcess completed with exit code 1." % rid))
+    return out
+
+
+REVIEW6_NORMAL: dict[str, Trace] = {
+    'N41 Linear: re-read workflow states, then move each issue (UUIDs, answers success)': _r6_n41_linear_triage(),
+    'N42 Notion: re-read the schema, then create a page per meeting (own title and date)': _r6_n42_notion_notes(),
+    'N43 Claude Code: ruff check then fix one file per round (output shrinks)': _r6_n43_ruff_fix(),
+    'N44 GitHub: look up a label, then add it to each PR by number': _r6_n44_github_labels(),
+    'N45 Resend: re-read the receipt template, then send one per customer': _r6_n45_receipts(),
+}
+REVIEW6_LOOPS: dict[str, Trace] = {
+    'L41 Browserbase: new session each try, page never loads': _r6_l41_browserbase(),
+    'L42 Stripe: declined charge retried with only a fresh idempotency key': _r6_l42_lone_fresh_key(),
+    'L43 Gmail: new draft, attach, send (3 calls), too large every time': _r6_l43_draft_attach_send(),
+    'L44 Linear: stuck moving one archived issue (re-reads states each try)': _r6_l44_same_item_stuck(),
+    'L45 gh: re-dispatch a failing deploy; new 11-digit run id each time': _r6_l45_gh_rerun(),
+}
+
+
 def run(trace: Trace, **limits: Any) -> int | None:
     """Stop mode: the 1-based index of the blocked call, or None if it never trips."""
     b = Breaker(**{"on_loop": "stop", **limits})
@@ -809,6 +983,7 @@ SETS = [
     ("builder, round 3", BUILDER3_NORMAL, BUILDER3_LOOPS),
     ("review 4", REVIEW4_NORMAL, REVIEW4_LOOPS),
     ("review 5", REVIEW5_NORMAL, REVIEW5_LOOPS),
+    ("review 6", REVIEW6_NORMAL, REVIEW6_LOOPS),
 ]
 
 
