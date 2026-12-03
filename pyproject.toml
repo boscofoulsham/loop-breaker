@@ -3,7 +3,7 @@ requires = ["hatchling>=1.21"]
 build-backend = "hatchling.build"
 
 [project]
-name = "loop-breaker"
+name = "agent-loop-breaker"
 version = "0.1.0"
 description = "A circuit breaker for AI agents: stop runaway runs by step count, wall time, token or cost budget, and repeated tool calls, with a readable report."
 readme = "README.md"

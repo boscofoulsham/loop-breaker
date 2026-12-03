@@ -2,7 +2,7 @@
 # PyPI", "Run workflow"); never on push, tag or schedule.
 #
 # Uses PyPI trusted publishing, so there is no API token in the repo. One-time
-# setup on PyPI: add a (pending) trusted publisher for project "loop-breaker"
+# setup on PyPI: add a (pending) trusted publisher for project "agent-loop-breaker"
 # with owner boscofoulsham, repository loop-breaker, workflow publish.yml and
 # environment pypi. Create the "pypi" environment in the repo's settings
 # (required reviewers recommended).
@@ -52,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/loop-breaker
+      url: https://pypi.org/p/agent-loop-breaker
     permissions:
       id-token: write  # trusted publishing
     steps:

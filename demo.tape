@@ -1,5 +1,5 @@
 # VHS script for the README GIF: https://github.com/charmbracelet/vhs
-# After `pip install loop-breaker` (or `pip install -e .` in a clone):   vhs demo.tape
+# After `pip install agent-loop-breaker` (or `pip install -e .` in a clone):   vhs demo.tape
 Output demo.gif
 
 Set Shell "bash"

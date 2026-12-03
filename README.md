@@ -57,11 +57,11 @@ The toy agent in `loop-breaker demo` is scripted (no API key, no network). At tu
 ## Quickstart
 
 ```bash
-pip install loop-breaker        # Python 3.10+, no dependencies
+pip install agent-loop-breaker  # Python 3.10+, no dependencies
 loop-breaker demo
 ```
 
-From a clone: `pip install -e .` instead of the first line.
+The package on PyPI is `agent-loop-breaker` (the name `loop-breaker` was too close to an existing project); you import it as `loop_breaker`. From a clone: `pip install -e .` instead of the first line.
 
 In your own agent loop, call `breaker.step()` before each tool call, `breaker.record_result()` after it, and `breaker.record_usage()` after each model call. Or wrap your tools with `@breaker.guard`, which does the first two for you:
 
@@ -125,7 +125,7 @@ A Breaker tracks one run. `with breaker:` starts a new run (it resets a breaker 
 
 Each adapter is a small file on top of the framework's own public hook API, and is tested in CI against the real package with a stub model (no API calls), in both warn and stop mode. Install the extra you need.
 
-**LangGraph** (`pip install "loop-breaker[langgraph]"`): a LangChain callback handler, so it works for any graph or runnable, sync or async, including `stream` and `batch`. Each top-level run (every input of a `batch`) gets its own copy of the breaker. LangChain logs an exception raised in a callback ("Error in LoopBreakerCallback.on_tool_start callback: ...") before it re-raises it; the adapter adds a logging filter that drops that line for its own `BudgetExceeded` and `LoopDetected`, so you only see the exception. Anything else raised in the callback, such as your own exception from `on_warning`, is still logged.
+**LangGraph** (`pip install "agent-loop-breaker[langgraph]"`): a LangChain callback handler, so it works for any graph or runnable, sync or async, including `stream` and `batch`. Each top-level run (every input of a `batch`) gets its own copy of the breaker. LangChain logs an exception raised in a callback ("Error in LoopBreakerCallback.on_tool_start callback: ...") before it re-raises it; the adapter adds a logging filter that drops that line for its own `BudgetExceeded` and `LoopDetected`, so you only see the exception. Anything else raised in the callback, such as your own exception from `on_warning`, is still logged.
 
 ```python
 from loop_breaker import Breaker
@@ -135,7 +135,7 @@ breaker = Breaker(max_steps=40, max_tokens=200_000)
 graph.invoke(inputs, config={"callbacks": [LoopBreakerCallback(breaker)]})   # raises BudgetExceeded (or LoopDetected in stop mode)
 ```
 
-**OpenAI Agents SDK** (`pip install "loop-breaker[openai-agents]"`): run hooks. The SDK wraps errors raised in hooks in its own `UserError`, so use `find_trip` to get ours back. Each run gets its own copy of the breaker, recognised by the run's usage object, so one hooks object can be shared by concurrent runs.
+**OpenAI Agents SDK** (`pip install "agent-loop-breaker[openai-agents]"`): run hooks. The SDK wraps errors raised in hooks in its own `UserError`, so use `find_trip` to get ours back. Each run gets its own copy of the breaker, recognised by the run's usage object, so one hooks object can be shared by concurrent runs.
 
 ```python
 from agents import Runner
@@ -152,7 +152,7 @@ except Exception as exc:
     print(trip.report)
 ```
 
-**Pydantic AI** (`pip install "loop-breaker[pydantic-ai]"`): a capability. Our exceptions come out of `agent.run()` unchanged. The breaker you pass is a template: each run of the agent, including runs at the same time, gets its own copy, so an agent defined once at module level is fine. `cap.last_breaker` is the copy the latest run used.
+**Pydantic AI** (`pip install "agent-loop-breaker[pydantic-ai]"`): a capability. Our exceptions come out of `agent.run()` unchanged. The breaker you pass is a template: each run of the agent, including runs at the same time, gets its own copy, so an agent defined once at module level is fine. `cap.last_breaker` is the copy the latest run used.
 
 ```python
 from pydantic_ai import Agent
@@ -163,7 +163,7 @@ cap = LoopBreakerCapability(Breaker(max_steps=40, max_seconds=120))
 agent = Agent(model, capabilities=[cap])
 ```
 
-**CrewAI** (`pip install "loop-breaker[crewai]"`): execution hooks, registered while the `with` block is open. CrewAI swallows hook errors other than its own `HookAborted`, so the adapter blocks the tool call and then aborts the run at the next model call. The same goes for an exception you raise from `on_warning`: inside the `with` block it arrives as a `HookAborted` whose `__cause__` is your exception, and the `with` block re-raises your own exception. Each crew run gets its own copy of the breaker, keyed by the Crew object the hooks see; `kickoff_for_each` copies the crew per input, so each input is its own run. Kicking off the same Crew object twice inside one `with` block shares a breaker.
+**CrewAI** (`pip install "agent-loop-breaker[crewai]"`): execution hooks, registered while the `with` block is open. CrewAI swallows hook errors other than its own `HookAborted`, so the adapter blocks the tool call and then aborts the run at the next model call. The same goes for an exception you raise from `on_warning`: inside the `with` block it arrives as a `HookAborted` whose `__cause__` is your exception, and the `with` block re-raises your own exception. Each crew run gets its own copy of the breaker, keyed by the Crew object the hooks see; `kickoff_for_each` copies the crew per input, so each input is its own run. Kicking off the same Crew object twice inside one `with` block shares a breaker.
 
 ```python
 from loop_breaker import Breaker, find_trip
