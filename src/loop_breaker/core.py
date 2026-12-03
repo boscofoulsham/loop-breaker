@@ -32,6 +32,7 @@ from .similarity import (
     jaccard,
     loose,
     mask_digits,
+    mask_times,
     mask_volatile,
     no_word_swapped,
     normalise,
@@ -151,7 +152,7 @@ class Step:
     _novel_call: bool = field(repr=False, default=True)
     _excluded: bool = field(repr=False, default=False)
     _wait: bool = field(repr=False, default=False)
-    _mfp: str = field(repr=False, default="")  # tool + args with volatile tokens masked
+    _mfp: str = field(repr=False, default="")  # tool + args with times masked (the cycle rule)
     _shingles: frozenset[str] | None = field(repr=False, default=None)
     result: Any = field(repr=False, default=_UNSET)
     _result_fp: str | None = field(repr=False, default=None)
@@ -243,9 +244,11 @@ class Breaker:
             where a word was swapped for another never match. ``1.0`` means
             exact matches only.
         on_loop: ``"warn"`` (default) or ``"stop"``.
-        on_warning: called with a ``LoopWarning`` once per stuck loop (after
-            a warning, nothing more is reported until something new happens).
-            Raising from it stops the run with your exception.
+        on_warning: called with a ``LoopWarning`` once per stall (after a
+            warning, nothing more is reported until something new happens,
+            and the same loop is reported again only once it has been broken:
+            the repeated call got a different answer, or the cycle stopped
+            going round). Raising from it stops the run with your exception.
         max_exact_repeats: see above (``None`` turns it off).
         cycle_repeats: rounds of a 2-4 call cycle that count as a loop
             (``None`` turns it off).
@@ -617,7 +620,7 @@ class Breaker:
         nums = numbers(norm)
         wds = words(loose_text)
         fp = fingerprint(tool, canon)
-        mfp = fingerprint(tool, mask_volatile(canon))
+        mfp = fingerprint(tool, mask_times(canon))
         is_wait = tool.lower() in self.wait_tools or has_shell_sleep(norm)
         with self._lock:
             if self.tripped is not None:
@@ -699,6 +702,12 @@ class Breaker:
                     ("no_progress",),
                 )
             )
+        if not current._excluded and not current._wait:
+            # A cycle that didn't go round at this step has been broken: if
+            # it comes back later, that's a new stall and is warned again. A
+            # steady cycle fires at every step, so it stays warned once.
+            fired = {sig for *_, sig in signals}
+            self._warned = {w for w in self._warned if w[0] != "cycle" or w in fired}
         if not signals:
             return []
         if self.on_loop == "stop":
@@ -708,7 +717,7 @@ class Breaker:
         out = []
         for kind, message, limit, value, signature in signals:
             if signature in self._warned:
-                continue  # once per loop
+                continue  # once per loop, until the loop is broken
             if self._warned_since_progress:
                 continue  # this stall has already been reported; wait for something new
             self._warned.add(signature)
@@ -803,8 +812,10 @@ class Breaker:
                 )
 
         # 3. Short cycles: the same 2-4 calls, with the same (masked) results,
-        #    round after round. Volatile tokens in the arguments are masked
-        #    too, so a timestamped note in the cycle doesn't hide it.
+        #    round after round. Times in the arguments are masked too, so a
+        #    timestamped note in the cycle doesn't hide it; ids and plain
+        #    dates are not, so the same 2 calls per item of a batch (label
+        #    then archive each email) are different calls, not a cycle.
         if self.cycle_repeats is not None:
             longest = 4 * self.cycle_repeats
             seq = list(itertools.islice(reversed(self._history), longest - 1))[::-1] + [current]
@@ -904,6 +915,11 @@ class Breaker:
                 self._unstale()
             else:
                 self._stale += 1
+            if s.result is not _UNSET and s._result_novel and not s._digit_only:
+                # This call got a new answer (not just a new number straight
+                # after itself): its repeat loop is broken, so a later stall
+                # of the same call is a new loop and is warned again.
+                self._warned.discard(("repeat", s.tool, s._lfp))
 
     def _unstale(self) -> None:
         self._stale = 0

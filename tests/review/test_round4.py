@@ -233,22 +233,14 @@ def test_normal_trace_gets_no_warning(name):
     assert stop_at(NORMAL4[name]) is None
 
 
-@pytest.mark.xfail(strict=True, reason="review4 M1: the cycle rule masks ids and dates in arguments, so a 2-call batch per item is a 'cycle'")
 @pytest.mark.parametrize("name", CYCLE_FP, ids=lambda n: n.split()[0])
-def test_m1_per_item_batch_is_not_a_cycle(name):
+def test_m1_per_item_batch_is_not_a_cycle(name):  # review4 M1, fixed
     assert warned_at(NORMAL4[name]) == []
 
 
 @pytest.mark.parametrize("name", CYCLE_FP, ids=lambda n: n.split()[0])
-def test_m1_per_item_batch_is_flagged_where_it_is_today(name):
-    b = Breaker(on_loop="stop")
-    with pytest.raises(LoopDetected) as ei:
-        for tool, args, result in NORMAL4[name]:
-            b.record_result(result, b.step(tool, args))
-    assert ei.value.reason == "cycle" and ei.value.report.blocked.index == 6
-    # every call in the "cycle" was a different call
-    recent = ei.value.report.recent
-    assert len({(s.tool, s.args) for s in recent}) == len(recent)
+def test_m1_per_item_batch_is_not_stopped_in_stop_mode(name):  # review4 M1, fixed (was: stopped at call 6)
+    assert stop_at(NORMAL4[name]) is None
 
 
 def test_low_back_to_back_stateful_tools_are_flagged_where_it_is_today():
@@ -265,29 +257,26 @@ def test_loop_is_flagged(name):
     assert warned_at(LOOPS4[name])[:1] == [CAUGHT4[name]]
 
 
-@pytest.mark.xfail(strict=True, reason="review4 Low 1: 0x... addresses in test output aren't masked, so the cycle is never caught")
-def test_low_cycle_with_object_address_is_caught():
+def test_low_cycle_with_object_address_is_caught():  # review4 Low 1, fixed
     out = lambda i: pytest_out(1, 11, 0.4).replace("AssertionError", f"assert <Cart object at 0x7f{0x3a2b1c4d50 + 4096 * i:010x}> == 30")  # noqa: E731
     assert stop_at(_cart_cycle(out, 100)) is not None  # 300 calls
 
 
-def test_low_cycle_with_random_seed_is_never_caught_today():
-    # Low 1: documented class ("a random token"), but README says the
-    # exact-repeat cap catches it; for a cycle it doesn't.
+def test_low_cycle_with_random_seed_is_caught():  # review4 Low 1, fixed (was: never caught in 300 calls)
     out = lambda i: pytest_out(1, 11, 0.4, head=f"Using --randomly-seed={2_000_000_000 + 7919 * i}\n")  # noqa: E731
-    assert stop_at(_cart_cycle(out, 100)) is None  # 300 calls
+    assert stop_at(_cart_cycle(out, 100)) == 9
 
 
-@pytest.mark.xfail(strict=True, reason="review4 M2: a later stall of the same call after real progress gets no warning")
-def test_m2_second_stall_of_the_same_call_warns_again():
+def test_m2_second_stall_of_the_same_call_warns_again():  # review4 M2, fixed
     assert len(warned_at(LOOPS4[L13])) == 2
 
 
 def test_m2_second_stall_alone_would_warn():
-    # the 40-run stall on its own is warned at its 6th call; after an earlier
-    # warning for the same call it is silent
+    # the 40-run stall on its own is warned at its 6th call. After the first
+    # stall (warned at 6) it is warned again at call 18: the 6th call after
+    # call 12, whose answer was the new one (review4 M2, fixed; was silent)
     assert warned_at(LOOPS4[L13][11:]) == [6]
-    assert warned_at(LOOPS4[L13]) == [6]
+    assert warned_at(LOOPS4[L13]) == [6, 18]
 
 
 @pytest.mark.xfail(strict=True, reason="review4 Low 3: loop_window=10 silently turns off 4-call cycles (they need 12 steps)")

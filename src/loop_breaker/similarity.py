@@ -286,11 +286,35 @@ def preview(value: Any, limit: int = 80) -> str:
 # evidence of progress, so "1 failed in 0.43s" and "1 failed in 0.45s" are the
 # same answer. Plain numbers are NOT masked: a progress count going 5, 18, 33
 # is real progress.
+_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?")
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_CLOCK = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b")  # 10:03, 10:03:07, 10:03:07.123
+# durations: 0.43s, 12 ms, 3.2 sec, 1.5 seconds, 2 min
+_DURATION = re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds|min|mins|minutes)\b")
+_UNIX = re.compile(r"\b1\d{9}(?:\d{3})?\b")  # unix timestamps (10 or 13 digits starting 1)
+
+# Only what changes with the clock. The cycle rule masks these in arguments
+# (a timestamped note in the cycle), but not ids or plain dates: labelling
+# then archiving each email, or a backfill per date, is a batch of different
+# calls, not a cycle.
+_TIMES = [
+    (_DATETIME, "<time>"),
+    (_CLOCK, "<time>"),
+    (_DURATION, "<duration>"),
+    (_UNIX, "<time>"),
+]
+
 _VOLATILE = [
-    # ISO dates and datetimes, optionally with fraction and zone
-    (re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"), "<time>"),
-    # clock times 10:03, 10:03:07, 10:03:07.123
-    (re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b"), "<time>"),
+    # ISO datetimes, optionally with fraction and zone, then plain dates
+    (_DATETIME, "<time>"),
+    (_DATE, "<time>"),
+    (_CLOCK, "<time>"),
+    # memory addresses in reprs: <Cart object at 0x7f3a2b1c4d50> (not 40-hex
+    # wallet addresses or 64-hex hashes)
+    (re.compile(r"\b0x[0-9a-fA-F]{6,16}\b"), "<addr>"),
+    # random seeds printed by test runners: "Using --randomly-seed=1234"
+    # (pytest-randomly), "seed: 1234", "random seed 1234"
+    (re.compile(r"\b(seed)\b[\s=:]{1,3}\d+", re.IGNORECASE), r"\1=<seed>"),
     # UUIDs
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<id>"),
     # message ids like <1eef@mail> or <abc.123@host>
@@ -299,16 +323,22 @@ _VOLATILE = [
     (re.compile(r"\b(?:req|request|msg|message|evt|event|trace|span|run|job|txn|ch|pi|in)[_-][0-9A-Za-z]{5,}\b"), "<id>"),
     # long hex runs (hashes, opaque ids)
     (re.compile(r"\b[0-9a-f]{12,}\b"), "<id>"),
-    # durations: 0.43s, 12 ms, 3.2 sec, 1.5 seconds, 2 min
-    (re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds|min|mins|minutes)\b"), "<duration>"),
-    # unix timestamps (10 or 13 digits starting 1)
-    (re.compile(r"\b1\d{9}(?:\d{3})?\b"), "<time>"),
+    (_DURATION, "<duration>"),
+    (_UNIX, "<time>"),
 ]
 
 
 def mask_volatile(text: str) -> str:
     """Replace timestamps, durations and ids in ``text`` with placeholders."""
     for pattern, repl in _VOLATILE:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def mask_times(text: str) -> str:
+    """Replace datetimes, clock times, durations and unix timestamps in
+    ``text`` with placeholders. Ids and plain dates are kept."""
+    for pattern, repl in _TIMES:
         text = pattern.sub(repl, text)
     return text
 

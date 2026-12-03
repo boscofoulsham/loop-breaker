@@ -932,7 +932,8 @@ def test_report_reason_covers_cycle():
     assert '"cycle"' in Report.__doc__
 
 
-def test_the_same_cycle_after_progress_in_the_other_phase_is_not_a_new_warning():
+def test_a_cycle_that_was_broken_and_comes_back_warns_again():
+    # review4 M2: once a loop has been broken, a later stall is a new one.
     b = Breaker(loop_threshold=None, max_exact_repeats=None)
 
     def rounds(first, second, n):
@@ -942,5 +943,34 @@ def test_the_same_cycle_after_progress_in_the_other_phase_is_not_a_new_warning()
 
     rounds("read", "grep", 4)
     b.record_result("something new", b.step("ls", {}))
-    rounds("grep", "read", 4)  # B -> A this time: the same loop
+    rounds("grep", "read", 4)  # B -> A this time: the same loop, back again
+    assert [(w.kind, w.step.index) for w in b.warnings] == [("cycle", 6), ("cycle", 15)]
+
+
+def test_a_steady_cycle_with_something_new_each_round_warns_once():
+    # L10: a timestamped note each round is new every time (so it resets the
+    # one-warning-per-stall gate), but the cycle goes round at every step, so
+    # it is never "broken" and is reported once.
+    from realistic_traces import REVIEW3_LOOPS
+
+    trace = REVIEW3_LOOPS["L10 timestamped note each turn, then the same failing fetch and parse"] * 3
+    b = Breaker(max_steps=len(trace) + 1)
+    for tool, args, result in trace:
+        b.record_result(result, b.step(tool, args))
     assert [w.kind for w in b.warnings] == ["cycle"]
+
+
+def test_a_repeat_warns_again_only_after_the_same_call_gets_a_new_answer():
+    # review4 M2: a detour (something new from another call) doesn't break
+    # the loop; a different answer from the repeated call does.
+    b = Breaker()
+    for _ in range(8):
+        b.record_result("FAIL total", b.step("Bash", {"command": "npm test"}))
+    b.record_result("src/ tests/", b.step("Bash", {"command": "ls"}))
+    for _ in range(8):
+        b.record_result("FAIL total", b.step("Bash", {"command": "npm test"}))
+    assert [w.step.index for w in b.warnings] == [6]
+    b.record_result("The file has been updated.", b.step("Edit", {"file_path": "cart.js"}))
+    for _ in range(8):
+        b.record_result("FAIL discount", b.step("Bash", {"command": "npm test"}))
+    assert [w.step.index for w in b.warnings] == [6, 25]  # 19 is the new answer; 20-25 the new stall
