@@ -1042,10 +1042,10 @@ def test_documented_limits_of_the_cycle_rule():
 # ------------------------------------------------ review 5: fresh ids, unix ids
 
 
-def _fresh_id_rounds(b, rounds, *, anchored=True):
+def _fresh_id_rounds(b, rounds, *, anchored=True, first=0):
     import uuid
 
-    for i in range(rounds):
+    for i in range(first, first + rounds):
         sid = str(uuid.UUID(int=7919 * i + 1))
         create = {"template": "python-3.12"} if anchored else {"template": "python-3.12", "seq": sid}
         b.record_result(f"Sandbox {sid} is ready", b.step("create_sandbox", create))
@@ -1069,9 +1069,11 @@ def test_a_loop_with_a_fresh_id_in_its_args_is_caught():
 def test_a_fresh_id_loop_that_keeps_coming_back_is_one_loop():
     # Its signature masks the ids: broken by something new and resumed with
     # new ids, it is the same loop, so it counts towards the 3-warning cap.
+    # Each stint makes new ids: a fresh id is never one an earlier answer
+    # showed (that would make it a batch item, see the tests below).
     b = Breaker()
     for k in range(6):
-        _fresh_id_rounds(b, 4)
+        _fresh_id_rounds(b, 4, first=4 * k)
         b.record_result(f"pip says: attempt {k}", b.step("pip_install", {"package": "pandas", "try": k}))
     assert [w.kind for w in b.warnings] == ["cycle"] * 3
 
@@ -1087,6 +1089,81 @@ def test_a_batch_where_every_call_names_its_item_is_not_a_cycle():
         tid = f"6f1c2a4e-0b7d-4c1e-9a3f-{i:012x}"
         b.record_result("assigned", b.step("assign_ticket", {"ticket_id": tid, "team": "billing"}))
         b.record_result("tagged", b.step("add_tag", {"ticket_id": tid, "tag": "refund"}))
+    assert b.tripped is None
+
+
+def _listed_batch(b, ids, *, listed=True, echo=False):
+    # Re-read the same label before each email, then add it. With
+    # ``listed``, a search first showed every message id.
+    if listed:
+        b.record_result({"messages": [{"id": m, "subject": f"Newsletter {k}"} for k, m in enumerate(ids)]},
+                        b.step("search_messages", {"q": "category:promotions"}))
+    for m in ids:
+        b.record_result({"id": "Label_7"}, b.step("get_label", {"name": "Newsletters"}))
+        answer = {"id": m, "labelIds": ["Label_7"]} if echo else "ok"  # Gmail's modify answers the message
+        b.record_result(answer, b.step("add_label", {"message_id": m, "label": "Label_7"}))
+
+
+def test_a_batch_over_ids_an_earlier_answer_listed_is_not_a_cycle():
+    # review6: in a batch the item ids were shown before the batch started
+    # (the search or list that started it); in a fresh-id loop the id is
+    # first shown inside the loop, or never. So listed ids are batch items.
+    ids = [f"18c{i:013x}" for i in range(12)]
+    for echo in (False, True):  # an answer that shows the id again doesn't make it new
+        b = Breaker(on_loop="stop")
+        _listed_batch(b, ids, echo=echo)
+        assert b.tripped is None and b.warnings == []
+    # The same batch whose ids were never in an answer (typed into the
+    # prompt) is still flagged, as Limits says.
+    b = Breaker(on_loop="stop")
+    with pytest.raises(LoopDetected) as ei:
+        _listed_batch(b, ids, listed=False)
+    assert ei.value.reason == "cycle"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda i: f"sbx_{i:04d}Qm7kTz9w",  # an unlisted prefix with a digit in its tail
+        lambda i: f"i{i:04d}x7k2m9q4w8e1r5t",  # a compact 21-character token (E2B-style)
+        lambda i: f"r{1800042377190366891 + 7919 * i}",  # r plus digits, no separator (Gmail drafts)
+        lambda i: f"sess-{i:03d}a8Hn2kd91",
+    ],
+    ids=["sbx_", "compact", "r+digits", "sess-"],
+)
+def test_a_fresh_id_of_a_wider_shape_is_caught_when_a_tool_made_it(make):
+    # review6 Low 2: ids of these shapes aren't masked in answers, so the
+    # create call's answer is new every round. The cycle rule masks them when
+    # the loop's own arguments use every id that changed in the answer.
+    def rounds(b, n, first=0):
+        for i in range(first, first + n):
+            sid = make(i)
+            b.record_result({"sandbox_id": sid, "status": "ready"}, b.step("create_sandbox", {"template": "python-3.12"}))
+            b.record_result("ModuleNotFoundError: No module named 'polars'", b.step("run_code", {"sandbox_id": sid, "code": "import polars"}))
+
+    b = Breaker(on_loop="stop")
+    with pytest.raises(LoopDetected) as ei:
+        rounds(b, 10)
+    assert ei.value.reason == "cycle" and ei.value.report.blocked.index == 6
+    b = Breaker()  # one warning over the whole loop, not one per round
+    rounds(b, 100)
+    assert [(w.kind, w.step.index) for w in b.warnings] == [("cycle", 6)]
+
+
+def test_wider_id_shapes_are_not_ids_unless_a_tool_made_them():
+    # A batch over customers (cus_...) whose ids were never in an answer:
+    # with the same call before each item and the same answers, it is not
+    # flagged, because nothing showed those ids (they aren't fresh).
+    b = Breaker(on_loop="stop")
+    for i in range(12):
+        b.record_result({"label": "L7"}, b.step("get_config", {"name": "default"}))
+        b.record_result({"ok": True}, b.step("apply", {"customer": f"cus_{i:04d}R2pLm9QxT4", "label": "L7"}))
+    assert b.tripped is None
+    # An answer whose new token the loop never uses is news, as before.
+    b = Breaker(on_loop="stop")
+    for i in range(12):
+        b.record_result({"build": f"bld_{i:04d}k2m9q4w8"}, b.step("start_build", {"target": "web"}))
+        b.record_result("failed: missing env", b.step("get_build_log", {"target": "web"}))
     assert b.tripped is None
 
 

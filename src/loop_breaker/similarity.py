@@ -79,7 +79,7 @@ def _cap(s: str) -> str:
     return f"{s[:_SHINGLE_LIMIT]}...<{len(s)} chars sha:{_letters(s)}>"
 
 
-def _cap_result(s: str) -> str:
+def _cap_result(s: str, ids: set[str] | None = None) -> str:
     """Long strings in a tool's answer: two hashes of the whole text instead
     of a head, so a change anywhere in it is news.
 
@@ -94,9 +94,9 @@ def _cap_result(s: str) -> str:
         # Masking costs about half a millisecond per KB: past 256 KB, the
         # first and last 128 KB stand for the whole answer.
         half = _MASK_LIMIT // 2
-        masked = mask_volatile(s[:half]) + "\n...\n" + mask_volatile(s[-half:])
+        masked = mask_volatile(s[:half], ids) + "\n...\n" + mask_volatile(s[-half:], ids)
     else:
-        masked = mask_volatile(s)
+        masked = mask_volatile(s, ids)
     return f"<long text sha:{_letters(masked)} nd:{_letters(mask_digits(masked))}>"
 
 
@@ -171,11 +171,16 @@ def normalise(value: Any, ignore_keys: Iterable[str] = ()) -> Any:
     return _normalise(value, frozenset(ignore_keys), 0)
 
 
-def normalise_result(value: Any) -> Any:
+def normalise_result(value: Any, ids: set[str] | None = None) -> Any:
     """``normalise`` for a tool's answer: a long string becomes two hashes of
     its whole text (see ``_cap_result``) rather than a head plus a hash, so
-    an answer that changes past its first few KB is still a new answer."""
-    return _normalise(value, frozenset(), 0, _cap_result)
+    an answer that changes past its first few KB is still a new answer.
+
+    With ``ids``, the ids found while masking long strings are added to it
+    (see ``mask_volatile``)."""
+    if ids is None:
+        return _normalise(value, frozenset(), 0, _cap_result)
+    return _normalise(value, frozenset(), 0, lambda s: _cap_result(s, ids))
 
 
 def dumps(norm: Any) -> str:
@@ -403,13 +408,55 @@ _VOLATILE = [
     (_DURATION, "<duration>"),
     (_UNIX, "<time>"),
 ]
+# The patterns above whose matches are ids or dates (an item a call can be
+# about), as opposed to times of day, durations, addresses and seeds.
+_ID_LIKE = frozenset({1, 5, 6, 7, 8, 10})
+_MAX_ID_LEN = 128  # longer matches are not remembered as ids
+
+# Wider id shapes, used only by the cycle rule (Breaker._fresh_ids) and only
+# when a tool's answer made the id: an unlisted prefix with a digit in its
+# tail (sbx_4kQ93nTz, sess-8Hn2kd91), and compact tokens of 16-64 letters and
+# digits with both in them (r1800042377190366891, E2B-style sandbox ids,
+# nanoids without - or _). Everywhere else they are kept: a batch over
+# customers (cus_...) or a slug like release-20261101 stays as it is.
+_WIDE_IDS = re.compile(
+    r"\b[A-Za-z]{1,10}[_-](?=[A-Za-z]*\d)[A-Za-z0-9]{8,64}\b"
+    r"|\b(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{16,64}\b"
+)
 
 
-def mask_volatile(text: str) -> str:
-    """Replace timestamps, durations and ids in ``text`` with placeholders."""
-    for pattern, repl in _VOLATILE:
-        text = pattern.sub(repl, text)
+def mask_volatile(text: str, ids: set[str] | None = None) -> str:
+    """Replace timestamps, durations and ids in ``text`` with placeholders.
+
+    With ``ids``, every id or date that is masked is added to it.
+    """
+    if ids is None:
+        for pattern, repl in _VOLATILE:
+            text = pattern.sub(repl, text)
+        return text
+
+    def keep(repl: str) -> Callable[[re.Match[str]], str]:
+        def sub(m: re.Match[str]) -> str:
+            if len(m.group(0)) <= _MAX_ID_LEN:
+                ids.add(m.group(0))
+            return repl
+
+        return sub
+
+    for i, (pattern, repl) in enumerate(_VOLATILE):
+        text = pattern.sub(keep(repl) if i in _ID_LIKE else repl, text)
     return text
+
+
+def mask_wide(text: str, wide: set[str]) -> str:
+    """Mask the wider id shapes (after ``mask_volatile``), adding each one
+    to ``wide``. Only the cycle rule uses this."""
+
+    def sub(m: re.Match[str]) -> str:
+        wide.add(m.group(0))
+        return "<id>"
+
+    return _WIDE_IDS.sub(sub, text)
 
 
 def mask_times(text: str) -> str:

@@ -32,6 +32,7 @@ from .similarity import (
     jaccard,
     loose,
     mask_digits,
+    mask_wide,
     mask_times,
     mask_volatile,
     no_word_swapped,
@@ -69,6 +70,7 @@ _COST_EPSILON = 1e-9  # so 0.1 + 0.2 "exactly at" a 0.3 limit doesn't trip
 # would otherwise warn after every idle gap for as long as it runs.
 _MAX_WARNINGS_PER_LOOP = 3
 _MASK_ARGS_LIMIT = 65_536  # longer (times-masked) arguments keep their ids for the cycle rule
+_MAX_WIDE_IN_RESULT = 16  # an answer with more wider-shape ids than this is never "only a fresh id changed"
 
 # Tools that only pass time. A call to one of them between two identical
 # calls makes the second one a poll rather than a repeat, and they are never
@@ -161,10 +163,14 @@ class Step:
     _mfp: str = field(repr=False, default="")  # tool + args with times masked (the cycle rule)
     _vfp: str = field(repr=False, default="")  # tool + args with times, dates and ids masked (see vfp())
     _tm: str | None = field(repr=False, default=None)  # times-masked args, until vfp() needs them
+    _ids: frozenset[str] = field(repr=False, default=frozenset())  # ids and dates vfp() masked
+    _wide: frozenset[str] = field(repr=False, default=frozenset())  # wider-shape ids vfp() masked
     _shingles: frozenset[str] | None = field(repr=False, default=None)
     result: Any = field(repr=False, default=_UNSET)
     _result_fp: str | None = field(repr=False, default=None)
     _mresult: str | None = field(repr=False, default=None)
+    _wresult: str | None = field(repr=False, default=None)  # result with wider-shape ids masked too
+    _rwide: frozenset[str] = field(repr=False, default=frozenset())  # those ids
     _result_novel: bool | None = field(repr=False, default=None)
     _dresult: str | None = field(repr=False, default=None)  # result with digits masked too
     _digit_only: bool = field(repr=False, default=False)  # only numbers changed since the same call
@@ -181,7 +187,13 @@ class Step:
         the cycle rule needs it, and only for an anchored round, so it is
         worked out on demand: masking costs more than the rest of a step."""
         if not self._vfp:
-            self._vfp = fingerprint(self.tool, mask_volatile(self._tm)) if self._tm is not None else self._mfp
+            if self._tm is None:
+                self._vfp = self._mfp
+            else:
+                ids: set[str] = set()
+                wide: set[str] = set()
+                self._vfp = fingerprint(self.tool, mask_wide(mask_volatile(self._tm, ids), wide))
+                self._ids, self._wide = frozenset(ids), frozenset(wide)
             self._tm = None
         return self._vfp
 
@@ -426,6 +438,7 @@ class Breaker:
             self._stale = 0
             self._pairs: dict[tuple[str, str], bool] = {}  # near-identical verdicts by fingerprint
             self._last_by_call: dict[str, Step] = {}  # fp -> latest step with that call and a result
+            self._answer_ids: dict[str, int] = {}  # id or date -> first step whose answer showed it
 
     @property
     def used(self) -> bool:
@@ -867,7 +880,9 @@ class Breaker:
         #    least one call of the round must be the same every round (times
         #    masked): the create or re-read that sits next to the fresh id.
         #    In a batch every call names its own item (label then archive
-        #    each email), so a batch is not a cycle.
+        #    each email), so a batch is not a cycle. And an id-masked match
+        #    must look like a fresh id (see _fresh_ids): not an item that an
+        #    answer listed before the loop.
         if self.cycle_repeats is not None:
             rounds = self.cycle_repeats
             longest = 4 * rounds
@@ -885,12 +900,17 @@ class Breaker:
                     continue
                 if not any(all(tail[p + r * k]._mfp == tail[p]._mfp for r in range(1, rounds)) for p in range(k)):
                     continue  # no call is the same every round: a batch, not a cycle
+                start = tail[0].index
                 same = all(
-                    (tail[j]._mfp == tail[j - k]._mfp or tail[j].vfp() == tail[j - k].vfp())
+                    (
+                        tail[j]._mfp == tail[j - k]._mfp
+                        or (tail[j].vfp() == tail[j - k].vfp() and self._fresh_ids(tail[j], tail[j - k], start))
+                    )
                     and (
                         tail[j]._mresult is None
                         or tail[j - k]._mresult is None
                         or tail[j]._mresult == tail[j - k]._mresult
+                        or self._only_fresh_id_changed(tail[j], tail[j - k], tail)
                     )
                     for j in range(k, need)
                 )
@@ -915,6 +935,45 @@ class Breaker:
                     break
         return out
 
+    def _fresh_ids(self, a: Step, b: Step, start: int) -> bool:
+        """``a`` and ``b`` (the same call a round apart) match only with ids
+        masked. Is the id that changed a fresh one made each round, rather
+        than the next item of a batch?
+
+        - An id of the wider shapes (``sbx_...``, compact tokens) counts only
+          if a tool's answer showed it before the call: a tool made it.
+        - If both calls name an id that an answer showed before the cycle's
+          first call (``start``), they are items of a list the agent is
+          working through: a batch, not a loop. In a fresh-id loop the id is
+          first shown inside the loop (the create call's answer), or never
+          (an idempotency key).
+        """
+        shown = self._answer_ids
+        only_a = (a._ids | a._wide) - (b._ids | b._wide)
+        only_b = (b._ids | b._wide) - (a._ids | a._wide)
+        for s, changed in ((a, only_a), (b, only_b)):
+            for t in changed & s._wide:
+                first = shown.get(t)
+                if first is None or first >= s.index:
+                    return False
+        listed_a = any(shown.get(t, start) < start for t in only_a)
+        return not (listed_a and any(shown.get(t, start) < start for t in only_b))
+
+    @staticmethod
+    def _only_fresh_id_changed(a: Step, b: Step, tail: list[Step]) -> bool:
+        """The answers of ``a`` and ``b`` differ only in ids of the wider
+        shapes (``sbx_...``, compact tokens), and the loop uses every one of
+        those ids in its arguments: the create call of a fresh-id loop whose
+        ids aren't masked in answers."""
+        if a._wresult is None or a._wresult != b._wresult or a._wresult == a._mresult:
+            return False
+        changed = a._rwide ^ b._rwide
+        used: set[str] = set()
+        for s in tail:
+            s.vfp()
+            used |= s._wide
+        return changed <= used
+
     # -------------------------------------------------------------- progress
 
     def record_result(self, result: Any, step: Step | None = None) -> None:
@@ -924,12 +983,16 @@ class Breaker:
         changing are not a loop), drive ``no_progress_steps`` and show up in
         the report. Never raises.
         """
+        ids: set[str] = set()
+        wide: set[str] = set()
         try:
-            masked = mask_volatile(dumps(normalise_result(result)))
+            masked = mask_volatile(dumps(normalise_result(result, ids)), ids)
             rfp = fingerprint("\x00result", masked)
             dfp = fingerprint("\x00result", mask_digits(masked))
+            wmasked = mask_wide(masked, wide)
+            wfp = fingerprint("\x00result", wmasked) if wide and len(wide) <= _MAX_WIDE_IN_RESULT else rfp
         except Exception:  # pragma: no cover - normalise is defensive already
-            rfp = dfp = None
+            rfp = dfp = wfp = None
         with self._lock:
             target = step if step is not None else (self._history[-1] if self._history else None)
             if target is None or target.blocked or target.result is not _UNSET:
@@ -937,6 +1000,9 @@ class Breaker:
             target.result = result
             target._result_fp = rfp
             target._mresult = rfp
+            target._wresult = wfp
+            if wfp != rfp:
+                target._rwide = frozenset(wide)
             target._result_novel = rfp is None or rfp not in self._seen_results
             target._dresult = dfp
             # The same call again straight after itself (nothing in between,
@@ -958,6 +1024,16 @@ class Breaker:
                     self._last_by_call[target._fp] = target
             if rfp is not None and len(self._seen_results) < _SEEN_CAP:
                 self._seen_results.add(rfp)
+            # Ids an answer showed: the cycle rule tells a batch over listed
+            # items from a loop that makes a fresh id each round.
+            shown = self._answer_ids
+            for t in ids | wide:
+                first = shown.get(t)
+                if first is None:
+                    if len(shown) < _SEEN_CAP:
+                        shown[t] = target.index
+                elif target.index < first:
+                    shown[t] = target.index
 
     def progress(self) -> None:
         """Tell the breaker the agent made real progress (resets ``no_progress_steps``)."""

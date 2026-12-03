@@ -212,7 +212,9 @@ LOOPS6 = {L41: l41_browserbase(), L42: l42_lone_fresh_key(), L43: l43_draft_atta
 ALL6 = {**NORMAL6, **LOOPS6}
 
 # first warning at the defaults (None = never)
-EXPECTED6 = {N41: 7, N42: None, N43: None, N44: None, N45: None, L41: 6, L42: None, L43: 9, L44: 6, L45: None}
+# N41 was 7 at review time; the builder's "listed ids are batch items" rule
+# (review6 section 2) clears it.
+EXPECTED6 = {N41: None, N42: None, N43: None, N44: None, N45: None, L41: 6, L42: None, L43: 9, L44: 6, L45: None}
 
 
 @pytest.mark.parametrize("name", list(ALL6), ids=lambda n: n.split()[0])
@@ -223,20 +225,19 @@ def test_trace_first_warning_and_stop_agree(name):
 
 
 def test_documented_limit_anchored_batch_is_one_warning():
-    # N41 is the README's documented limit: flagged once (call 7), not again
-    # for the rest of the batch.
-    assert warned_at(NORMAL6[N41]) == [7]
+    # N41's issue ids were listed by the search that started it, so it is a
+    # batch, not a fresh-id loop (no warning). Without that search (ids
+    # typed into the prompt) it is still the README's documented limit:
+    # flagged once (call 6), not again for the rest of the batch.
+    assert warned_at(NORMAL6[N41]) == []
+    unlisted = NORMAL6[N41][1:]
+    assert warned_at(unlisted) == [6]
     b = Breaker()
-    for t, a, r in NORMAL6[N41]:
+    for t, a, r in unlisted:
         b.record_result(r, b.step(t, a))
     assert "only ids or dates in the arguments changed" in b.warnings[0].message
-    assert warned_at(NORMAL6[N41], cycle_repeats=None) == []
-    assert warned_at(NORMAL6[N41], exclude_tools=["linear_list_workflow_states"]) == []
-
-
-@pytest.mark.xfail(strict=True, reason="review6 Low 1: a single call retried with only a fresh idempotency key (nothing in between) is never caught, and Limits doesn't say so")
-def test_low_lone_fresh_key_retry_is_caught():
-    assert stop_at(LOOPS6[L42]) is not None
+    assert warned_at(unlisted, cycle_repeats=None) == []
+    assert warned_at(unlisted, exclude_tools=["linear_list_workflow_states"]) == []
 
 
 def _fresh_id_loop(kind, rounds=10):
@@ -260,16 +261,17 @@ def _fresh_id_loop(kind, rounds=10):
 
 @pytest.mark.parametrize(
     "kind,first",
-    [("uuid", 6), ("hex16", 6), ("listed prefix (run_)", 6), ("r-digits", 6), ("r+digits", None), ("unlisted prefix (sbx_)", None), ("21-char token", None)],
+    [("uuid", 6), ("hex16", 6), ("listed prefix (run_)", 6), ("r-digits", 6), ("r+digits", 6), ("unlisted prefix (sbx_)", 6), ("21-char token", 6)],
 )
-def test_low_fresh_id_loops_are_caught_only_for_listed_id_shapes_where_it_is_today(kind, first):
-    # review6 Low 2: the README says a new draft or sandbox each try doesn't
-    # hide the loop, but only ids in the listed shapes are masked.
+def test_low_fresh_id_loops_are_caught_for_every_id_shape(kind, first):
+    # review6 Low 2 (fixed): r+digits, sbx_ and 21-char tokens were missed;
+    # the cycle rule now takes wider id shapes when a tool's answer made them.
     w = warned_at(_fresh_id_loop(kind))
     assert (w[:1] or [None])[0] == first
 
 
-def test_low_lone_fresh_key_retry_where_it_is_today():
+def test_low_lone_fresh_key_retry_is_documented():
+    # review6 Low 1 (closed by documenting it in Limits, with the way out).
     assert warned_at(LOOPS6[L42]) == []
     # the documented setting is the way out
     assert warned_at(LOOPS6[L42], ignore_arg_keys=["idempotency_key"]) == [6]
