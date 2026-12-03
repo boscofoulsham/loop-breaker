@@ -92,7 +92,7 @@ def test_bug_concurrent_runs_of_one_agent_share_one_breaker():
 
 
 def test_parallel_identical_tool_calls_in_one_response():
-    breaker = Breaker(loop_threshold=4)  # builder: default is now 5
+    breaker = Breaker(on_loop="stop", loop_threshold=4)  # builder: default is now 5
     agent = make_agent(lambda n: [ToolCallPart("search", {"query": "x"}, tool_call_id=f"c{n}_{k}") for k in range(6)], LoopBreakerCapability(breaker))
     with pytest.raises(LoopDetected):
         agent.run_sync("x", usage_limits=NO_LIMITS)

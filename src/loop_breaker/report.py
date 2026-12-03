@@ -31,7 +31,8 @@ class Report:
     """What happened in a run, frozen at the moment the breaker tripped.
 
     ``reason`` is one of ``"steps"``, ``"time"``, ``"tokens"``, ``"cost"``,
-    ``"repeat"``, ``"no_progress"``, or ``None`` when nothing tripped.
+    ``"repeat"``, ``"cycle"``, ``"no_progress"``, or ``None`` when nothing
+    tripped. ``warnings`` lists the loop warnings given in warn mode.
     """
 
     name: str
@@ -49,6 +50,7 @@ class Report:
     recent: list[StepView] = field(default_factory=list)
     top_repeats: list[tuple[int, str, str]] = field(default_factory=list)
     limits: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def tripped(self) -> bool:
@@ -89,6 +91,9 @@ class Report:
         if self.recent:
             lines.append("  last steps")
             lines.extend(f"    {s.line()}" for s in self.recent)
+        if self.warnings:
+            lines.append(f"  loop warnings ({len(self.warnings)})")
+            lines.extend(f"    {w}" for w in self.warnings[:10])
         repeats = [r for r in self.top_repeats if r[0] > 1]
         if repeats:
             lines.append("  most repeated calls")

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import functools
 import inspect
+import itertools
+import logging
 import threading
 import time
 from collections import Counter, deque
@@ -26,8 +28,11 @@ from .report import Report, StepView
 from .similarity import (
     dumps,
     fingerprint,
+    has_shell_sleep,
     jaccard,
     loose,
+    mask_digits,
+    mask_volatile,
     no_word_swapped,
     normalise,
     numbers,
@@ -41,14 +46,19 @@ __all__ = [
     "BreakerTripped",
     "BudgetExceeded",
     "LoopDetected",
+    "LoopWarning",
     "Step",
     "find_trip",
 ]
+
+log = logging.getLogger("loop_breaker")
+_HISTORY_CAP = 2000  # steps kept for loop detection when loop_window is None
 
 F = TypeVar("F", bound=Callable[..., Any])
 
 _UNSET: Any = object()
 _SEEN_CAP = 100_000  # distinct call/result fingerprints remembered per run
+_PAIR_CACHE_CAP = 50_000  # near-identical verdicts remembered per run
 _RECENT_IN_REPORT = 10
 _TOP_REPEATS = 3
 _COST_EPSILON = 1e-9  # so 0.1 + 0.2 "exactly at" a 0.3 limit doesn't trip
@@ -81,8 +91,24 @@ class BudgetExceeded(BreakerTripped):
 
 
 class LoopDetected(BreakerTripped):
-    """The agent repeated itself (``reason == "repeat"``) or stopped making
-    progress (``reason == "no_progress"``)."""
+    """Only raised with ``on_loop="stop"``. The agent repeated a call
+    (``reason == "repeat"``), went round a short cycle of calls
+    (``"cycle"``) or stopped making progress (``"no_progress"``)."""
+
+
+@dataclass(frozen=True)
+class LoopWarning:
+    """A loop signal. With ``on_loop="warn"`` (the default) the run goes on;
+    the warning is logged, passed to ``on_warning`` and kept in
+    ``breaker.warnings`` and the report."""
+
+    kind: str  # "repeat" | "cycle" | "no_progress"
+    message: str
+    step: StepView
+    breaker: str
+
+    def __str__(self) -> str:
+        return f"loop-breaker warning [{self.breaker}] at step {self.step.index}: {self.message}"
 
 
 def find_trip(exc: BaseException | None) -> BreakerTripped | None:
@@ -125,16 +151,21 @@ class Step:
     _novel_call: bool = field(repr=False, default=True)
     _excluded: bool = field(repr=False, default=False)
     _wait: bool = field(repr=False, default=False)
+    _mfp: str = field(repr=False, default="")  # tool + args with volatile tokens masked
     _shingles: frozenset[str] | None = field(repr=False, default=None)
     result: Any = field(repr=False, default=_UNSET)
     _result_fp: str | None = field(repr=False, default=None)
+    _mresult: str | None = field(repr=False, default=None)
     _result_novel: bool | None = field(repr=False, default=None)
+    _dresult: str | None = field(repr=False, default=None)  # result with digits masked too
+    _digit_only: bool = field(repr=False, default=False)  # only numbers changed since the same call
     _finalized: bool = field(repr=False, default=False)
     blocked: bool = False
 
     def made_progress(self) -> bool:
-        """A wait, a call not seen before, or a result not seen before."""
-        return self._wait or self._novel_call or self._result_novel is True
+        """A call not seen before, or a result not seen before (timestamps,
+        durations and ids masked)."""
+        return self._novel_call or self._result_novel is True
 
     def shingle_set(self) -> frozenset[str]:
         if self._shingles is None:
@@ -152,6 +183,11 @@ class Step:
         )
 
 
+def _rotation(calls: tuple[str, ...]) -> tuple[str, ...]:
+    """The same cycle read from any starting point: A->B and B->A are one loop."""
+    return min(calls[i:] + calls[:i] for i in range(len(calls)))
+
+
 def _positive(name: str, value: Any, *, integer: bool = False) -> None:
     if value is None:
         return
@@ -166,12 +202,29 @@ def _positive(name: str, value: Any, *, integer: bool = False) -> None:
 class Breaker:
     """Stops a runaway agent.
 
-    Every limit is optional. With no arguments the breaker only does repeat
-    detection: the 6th near-identical call to the same tool is blocked when
-    nothing new happened in between (no new call or new result from another
-    step, no wait) and the earlier calls all got the same result. Separately,
-    the 10th call with exactly the same tool and arguments within 20 steps is
-    always blocked, whatever came back.
+    Hard limits (``max_steps``, ``max_seconds``, ``max_tokens``,
+    ``max_cost_usd``) always stop the run: they are exact. Loop detection is
+    a heuristic, so by default it only warns (``on_loop="warn"``): the
+    warning is logged, passed to ``on_warning`` and kept in the report, and
+    the run goes on. ``on_loop="stop"`` makes loop signals raise
+    ``LoopDetected`` instead.
+
+    Loop signals, all counted over the whole run since the last time
+    something new happened (a call not seen before, or a result not seen
+    before with timestamps, durations and ids masked):
+
+    - repeat: the ``loop_threshold``-th near-identical call to one tool
+      with nothing new in between. Waits (``wait_tools``, or a shell command
+      that sleeps) between them make them a poll, not a repeat.
+    - exact repeat: the ``max_exact_repeats``-th call with exactly the same
+      tool and arguments since anything new happened, even with waits in
+      between. A new answer from that call resets the count, except when the
+      call came straight back (no wait) and only numbers or ids changed:
+      "issue #41" then "issue #42" is a duplicate side effect.
+    - cycle: the last ``cycle_repeats`` rounds of a 2-4 call pattern were
+      the same calls with the same (masked) results.
+    - no progress (off by default): ``no_progress_steps`` steps in a row
+      with nothing new.
 
     Args:
         max_steps: tool calls allowed. The next one raises ``BudgetExceeded``.
@@ -180,32 +233,34 @@ class Breaker:
             at every event, so a single call that hangs is not interrupted.
         max_cost_usd: spend allowed, from costs you report or ``price_per_mtok``.
         max_tokens: input + output tokens allowed.
-        loop_window: how many recent tool calls are compared.
-        loop_threshold: near-identical calls to one tool, within the window,
-            that count as a loop. The call that reaches it is blocked.
-            ``None`` turns this check off. An earlier call only counts if no
-            other step made progress since it (a call or result not seen
-            before, or a wait tool), and the counted calls must all have
-            returned the same result (when results are recorded).
-        max_exact_repeats: calls with exactly the same tool and arguments
-            allowed within the window, whatever the results or progress (a
-            reply with a fresh message id doesn't make a duplicate email
-            fine). The call that reaches it is blocked. ``None`` turns it off.
+        loop_window: how many recent steps loop detection may look back
+            over. ``None`` (default) means the whole run (the last 2,000 steps).
+        loop_threshold: near-identical calls that count as a repeat
+            (``None`` turns it off).
         similarity: 0-1. How alike two calls' arguments must be to count as
             the same call (character-trigram Jaccard on loosened args). Calls
             whose numbers differ (page=2 vs page=3, also inside strings) or
             where a word was swapped for another never match. ``1.0`` means
             exact matches only.
-        no_progress_steps: stop after this many steps in a row that made no
-            progress. A step makes progress if its result has not been seen
-            before in this run (or, when no results are recorded, if its call
-            has not been seen before). ``breaker.progress()`` resets the count.
-        exclude_tools: tool names that are never treated as loops. They
-            still count towards ``max_steps``.
-        wait_tools: tools that only pass time (default: ``sleep``, ``wait``,
-            ``delay``, ``pause`` and a few variants). A wait between two
-            identical calls makes them a poll, not a repeat; wait tools are
-            only subject to ``max_exact_repeats``.
+        on_loop: ``"warn"`` (default) or ``"stop"``.
+        on_warning: called with a ``LoopWarning`` once per stuck loop (after
+            a warning, nothing more is reported until something new happens).
+            Raising from it stops the run with your exception.
+        max_exact_repeats: see above (``None`` turns it off).
+        cycle_repeats: rounds of a 2-4 call cycle that count as a loop
+            (``None`` turns it off).
+        no_progress_steps: steps in a row with nothing new that count as a
+            loop (default ``None``, off; waits and excluded tools don't count
+            either way). A step is new if its result (masked) wasn't seen
+            before, or, with no result recorded, if its call wasn't. Off by
+            default because a batch of different writes that each answer
+            "ok" has nothing new either. ``breaker.progress()`` resets it.
+        exclude_tools: tool names never treated as loops. They still count
+            towards ``max_steps``.
+        wait_tools: tools that only pass time, matched in any case. Passing
+            it replaces the default list (``sleep``, ``wait``, ``wait_for``,
+            ``wait_seconds``, ``delay``, ``pause``, ``time_sleep``,
+            ``asyncio_sleep``).
         ignore_arg_keys: argument keys to drop before comparing calls, at
             any depth (request ids, timestamps).
         price_per_mtok: ``(input_usd, output_usd)`` per million tokens, used
@@ -220,11 +275,14 @@ class Breaker:
         max_seconds: float | None = None,
         max_cost_usd: float | None = None,
         max_tokens: int | None = None,
-        loop_window: int = 20,
+        loop_window: int | None = None,
         loop_threshold: int | None = 6,
         similarity: float = 0.85,
         *,
+        on_loop: str = "warn",
+        on_warning: Callable[[LoopWarning], Any] | None = None,
         max_exact_repeats: int | None = 10,
+        cycle_repeats: int | None = 3,
         no_progress_steps: int | None = None,
         exclude_tools: Iterable[str] = (),
         wait_tools: Iterable[str] = DEFAULT_WAIT_TOOLS,
@@ -239,17 +297,24 @@ class Breaker:
         _positive("max_tokens", max_tokens, integer=True)
         _positive("loop_window", loop_window, integer=True)
         _positive("no_progress_steps", no_progress_steps, integer=True)
-        if max_exact_repeats is not None:
-            _positive("max_exact_repeats", max_exact_repeats, integer=True)
-            if max_exact_repeats < 2:
-                raise ValueError("max_exact_repeats must be at least 2 (or None to turn it off)")
-        if loop_threshold is not None:
-            _positive("loop_threshold", loop_threshold, integer=True)
-            if loop_threshold < 2:
-                raise ValueError("loop_threshold must be at least 2 (or None to turn it off)")
-            if loop_threshold > loop_window:
+        if on_loop not in ("warn", "stop"):
+            raise ValueError(f'on_loop must be "warn" or "stop", got {on_loop!r}')
+        if on_warning is not None and not callable(on_warning):
+            raise TypeError("on_warning must be callable")
+        for label, value in (
+            ("loop_threshold", loop_threshold),
+            ("max_exact_repeats", max_exact_repeats),
+            ("cycle_repeats", cycle_repeats),
+        ):
+            if value is None:
+                continue
+            _positive(label, value, integer=True)
+            if value < 2:
+                raise ValueError(f"{label} must be at least 2 (or None to turn it off)")
+            if loop_window is not None and value > loop_window:
                 raise ValueError(
-                    f"loop_threshold ({loop_threshold}) can't be larger than loop_window ({loop_window})"
+                    f"{label} ({value}) can't be larger than loop_window ({loop_window}): "
+                    f"lower {label} too, set it to None, or leave loop_window unset (the whole run)"
                 )
         if isinstance(similarity, bool) or not isinstance(similarity, (int, float)):
             raise TypeError("similarity must be a number between 0 and 1")
@@ -267,13 +332,16 @@ class Breaker:
         self.max_seconds = max_seconds
         self.max_cost_usd = max_cost_usd
         self.max_tokens = max_tokens
-        self.loop_window = int(loop_window)
+        self.loop_window = int(loop_window) if loop_window is not None else None
+        self.on_loop = on_loop
+        self.on_warning = on_warning
+        self.cycle_repeats = cycle_repeats
         self.loop_threshold = loop_threshold
         self.similarity = float(similarity)
         self.no_progress_steps = no_progress_steps
         self.max_exact_repeats = max_exact_repeats
         self.exclude_tools = frozenset(exclude_tools)
-        self.wait_tools = frozenset(wait_tools)
+        self.wait_tools = frozenset(str(t).lower() for t in wait_tools)
         self.ignore_arg_keys = frozenset(ignore_arg_keys)
         self.price_per_mtok = tuple(price_per_mtok) if price_per_mtok else None
         self.name = name
@@ -292,7 +360,10 @@ class Breaker:
             loop_window=self.loop_window,
             loop_threshold=self.loop_threshold,
             similarity=self.similarity,
+            on_loop=self.on_loop,
+            on_warning=self.on_warning,
             max_exact_repeats=self.max_exact_repeats,
+            cycle_repeats=self.cycle_repeats,
             no_progress_steps=self.no_progress_steps,
             exclude_tools=self.exclude_tools,
             wait_tools=self.wait_tools,
@@ -315,12 +386,17 @@ class Breaker:
             self.cost_usd = 0.0
             self.cost_known = False
             self.tripped: BreakerTripped | None = None
-            self._history: deque[Step] = deque(maxlen=max(self.loop_window, _RECENT_IN_REPORT))
+            self._history: deque[Step] = deque(maxlen=max(self.loop_window or _HISTORY_CAP, _RECENT_IN_REPORT))
+            self.warnings: list[LoopWarning] = []
+            self._warned: set[Any] = set()
+            self._warned_since_progress = False
             self._blocked: Step | None = None
             self._seen_calls: set[str] = set()
             self._seen_results: set[str] = set()
             self._counts: dict[str, list[Any]] = {}  # fp -> [count, first Step]
             self._stale = 0
+            self._pairs: dict[tuple[str, str], bool] = {}  # near-identical verdicts by fingerprint
+            self._last_by_call: dict[str, Step] = {}  # fp -> latest step with that call and a result
 
     @property
     def used(self) -> bool:
@@ -367,10 +443,12 @@ class Breaker:
             "max_seconds": self.max_seconds,
             "max_tokens": self.max_tokens,
             "max_cost_usd": self.max_cost_usd,
+            "on_loop": self.on_loop,
             "loop_threshold": self.loop_threshold,
-            "loop_window": self.loop_window if self.loop_threshold else None,
+            "loop_window": self.loop_window,
             "similarity": self.similarity if self.loop_threshold else None,
             "max_exact_repeats": self.max_exact_repeats,
+            "cycle_repeats": self.cycle_repeats,
             "no_progress_steps": self.no_progress_steps,
         }
 
@@ -402,6 +480,7 @@ class Breaker:
             recent=[s.view() for s in recent],
             top_repeats=[(int(c), s.tool, preview(s.args, 70)) for c, s in top],
             limits=self.limits(),
+            warnings=[str(w) for w in self.warnings],
         )
 
     def _trip(self, cls: type[BreakerTripped], reason: str, message: str, limit: Any, value: Any) -> BreakerTripped:
@@ -538,6 +617,8 @@ class Breaker:
         nums = numbers(norm)
         wds = words(loose_text)
         fp = fingerprint(tool, canon)
+        mfp = fingerprint(tool, mask_volatile(canon))
+        is_wait = tool.lower() in self.wait_tools or has_shell_sleep(norm)
         with self._lock:
             if self.tripped is not None:
                 raise self.tripped
@@ -556,19 +637,24 @@ class Breaker:
                 _words=wds,
                 _novel_call=fp not in self._seen_calls,
                 _excluded=tool in self.exclude_tools,
-                _wait=tool in self.wait_tools or tool.lower() in self.wait_tools,
+                _wait=is_wait,
+                _mfp=mfp,
             )
 
             if tokens is not None or cost is not None:
                 self._add_usage(None, None, tokens, cost)
 
-            self._check_step(current)  # raises if the call must not run
+            warnings = self._check_step(current)  # raises if the call must not run
             self.steps += 1
             self._history.append(current)
             self._count(current)
             if len(self._seen_calls) < _SEEN_CAP:
                 self._seen_calls.add(fp)
-            return current
+        for w in warnings:  # outside the lock: the callback may do anything
+            log.warning("%s", w)
+            if self.on_warning is not None:
+                self.on_warning(w)
+        return current
 
     def _block(self, step: Step) -> None:
         step.blocked = True
@@ -584,7 +670,7 @@ class Breaker:
         else:
             entry[0] += 1
 
-    def _check_step(self, current: Step) -> None:
+    def _check_step(self, current: Step) -> list[LoopWarning]:
         if self.max_steps is not None and self.steps >= self.max_steps:
             self._block(current)
             raise self._trip(
@@ -600,72 +686,160 @@ class Breaker:
             self._block(current)
             raise self._trip(BudgetExceeded, *budget)
 
+        signals: list[tuple[str, str, Any, Any, Any]] = []
         if not current._excluded:
-            self._check_repeats(current)
-
+            signals.extend(self._loop_signals(current))
         if self.no_progress_steps is not None and self._stale >= self.no_progress_steps:
-            self._block(current)
-            raise self._trip(
-                LoopDetected,
-                "no_progress",
-                f"{self._stale} steps in a row made no progress (nothing new came back)",
-                self.no_progress_steps,
-                self._stale,
+            signals.append(
+                (
+                    "no_progress",
+                    f"{self._stale} steps in a row made no progress (nothing new came back)",
+                    self.no_progress_steps,
+                    self._stale,
+                    ("no_progress",),
+                )
             )
+        if not signals:
+            return []
+        if self.on_loop == "stop":
+            kind, message, limit, value, _ = signals[0]
+            self._block(current)
+            raise self._trip(LoopDetected, kind, message, limit, value)
+        out = []
+        for kind, message, limit, value, signature in signals:
+            if signature in self._warned:
+                continue  # once per loop
+            if self._warned_since_progress:
+                continue  # this stall has already been reported; wait for something new
+            self._warned.add(signature)
+            w = LoopWarning(kind=kind, message=message, step=current.view(), breaker=self.name)
+            self.warnings.append(w)
+            out.append(w)
+            self._warned_since_progress = True
+        return out
 
     def _near_identical(self, a: Step, b: Step) -> bool:
         if a._fp == b._fp:
             return True
+        # A stuck run compares the same few calls again and again: remember
+        # the verdict so each step stays cheap however long the run gets.
+        key = (a._fp, b._fp) if a._fp < b._fp else (b._fp, a._fp)
+        verdict = self._pairs.get(key)
+        if verdict is None:
+            verdict = self._compare(a, b)
+            if len(self._pairs) >= _PAIR_CACHE_CAP:
+                self._pairs.clear()
+            self._pairs[key] = verdict
+        return verdict
+
+    def _compare(self, a: Step, b: Step) -> bool:
         if self.similarity >= 1.0 or a._numbers != b._numbers:
             return False
         if a._loose != b._loose and jaccard(a.shingle_set(), b.shingle_set()) < self.similarity:
             return False
         return no_word_swapped(a._words, b._words)
 
-    def _check_repeats(self, current: Step) -> None:
-        window = list(self._history)[-(self.loop_window - 1) :] if self.loop_window > 1 else []
+    def _loop_signals(self, current: Step) -> list[tuple[str, str, Any, Any, Any]]:
+        out: list[tuple[str, str, Any, Any, Any]] = []
 
-        # 1. Hard cap on exact repeats: results and progress don't matter.
+        # 1. Exact repeats since anything new happened, run-wide. Waits don't
+        #    reset it; a new result from the same call does.
         if self.max_exact_repeats is not None:
-            same = [s for s in window if s._fp == current._fp and not s._excluded]
-            if len(same) + 1 >= self.max_exact_repeats:
-                span = current.index - same[0].index + 1
-                self._block(current)
-                raise self._trip(
-                    LoopDetected,
-                    "repeat",
-                    f"{current.tool} was called {len(same) + 1} times with exactly the same arguments "
-                    f"in the last {span} steps",
-                    self.max_exact_repeats,
-                    len(same) + 1,
+            count, first, numbers_only = 1, current.index, False
+            for s in reversed(self._history):
+                if count >= self.max_exact_repeats:
+                    break  # enough to flag it; no need to look further back
+                if s._wait and s._fp != current._fp:
+                    continue
+                if s._fp == current._fp:
+                    if s._result_novel and not s._novel_call and not s._digit_only:
+                        break  # this call got a new answer: count from after it
+                    numbers_only = numbers_only or s._digit_only
+                    count += 1
+                    first = s.index
+                    if s._novel_call:
+                        break  # the original call
+                elif s.made_progress():
+                    break
+            if count >= self.max_exact_repeats:
+                out.append(
+                    (
+                        "repeat",
+                        f"{current.tool} was called {count} times with exactly the same arguments "
+                        f"in the last {current.index - first + 1} steps, with nothing new in between"
+                        + (" (only numbers or ids in its results changed)" if numbers_only else ""),
+                        self.max_exact_repeats,
+                        count,
+                        ("repeat", current.tool, current._lfp),  # same loop as rule 2: warn once
+                    )
                 )
 
-        # 2. Near-identical repeats with nothing new in between.
-        if self.loop_threshold is None or current._wait:
-            return
-        counted: list[Step] = []
-        for s in reversed(window):
-            if s.tool == current.tool and not s._excluded and self._near_identical(s, current):
-                counted.append(s)
-            elif s.made_progress():
-                break  # something new happened: earlier calls don't count
-        counted.reverse()
-        results = {m._result_fp for m in counted if m._result_fp is not None}
-        # A result that changed between the counted calls means the tool is
-        # still telling the agent something new (a job's status, say).
-        if len(results) <= 1 and len(counted) + 1 >= self.loop_threshold:
-            span = current.index - counted[0].index + 1
-            self._block(current)
-            kind = "the same" if all(m._fp == current._fp for m in counted) else "near-identical"
-            got = " and got the same result each time" if results else ""
-            raise self._trip(
-                LoopDetected,
-                "repeat",
-                f"{current.tool} was called {len(counted) + 1} times with {kind} arguments "
-                f"in the last {span} steps{got}, with nothing new in between",
-                self.loop_threshold,
-                len(counted) + 1,
-            )
+        # 2. Near-identical repeats with nothing new and no wait in between.
+        if self.loop_threshold is not None and not current._wait:
+            counted: list[Step] = []
+            for s in reversed(self._history):
+                if len(counted) + 1 >= self.loop_threshold:
+                    break  # enough to flag it
+                if s.tool == current.tool and not s._excluded and self._near_identical(s, current):
+                    if s._result_novel and not s._novel_call and counted:
+                        break  # the answer changed here (a poll that's moving)
+                    counted.append(s)
+                    if s._result_novel and not s._novel_call:
+                        break
+                elif s._wait or s.made_progress():
+                    break
+            if len(counted) + 1 >= self.loop_threshold:
+                first = counted[-1].index
+                kind = "the same" if all(m._fp == current._fp for m in counted) else "near-identical"
+                out.append(
+                    (
+                        "repeat",
+                        f"{current.tool} was called {len(counted) + 1} times with {kind} arguments "
+                        f"in the last {current.index - first + 1} steps, with nothing new in between",
+                        self.loop_threshold,
+                        len(counted) + 1,
+                        ("repeat", current.tool, current._lfp),
+                    )
+                )
+
+        # 3. Short cycles: the same 2-4 calls, with the same (masked) results,
+        #    round after round. Volatile tokens in the arguments are masked
+        #    too, so a timestamped note in the cycle doesn't hide it.
+        if self.cycle_repeats is not None:
+            longest = 4 * self.cycle_repeats
+            seq = list(itertools.islice(reversed(self._history), longest - 1))[::-1] + [current]
+            for k in (2, 3, 4):
+                need = k * self.cycle_repeats
+                if len(seq) < need:
+                    break
+                tail = seq[-need:]
+                if any(s._wait or s._excluded for s in tail):
+                    continue
+                if len({s._mfp for s in tail[:k]}) < 2:
+                    continue  # one call repeated: that's a repeat, not a cycle
+                same = all(
+                    tail[j]._mfp == tail[j - k]._mfp
+                    and (
+                        tail[j]._mresult is None
+                        or tail[j - k]._mresult is None
+                        or tail[j]._mresult == tail[j - k]._mresult
+                    )
+                    for j in range(k, need)
+                )
+                if same and all(tail[j]._mresult is not None for j in range(need - 1)):
+                    names = " -> ".join(s.tool for s in tail[:k])
+                    out.append(
+                        (
+                            "cycle",
+                            f"the same {k} calls ({names}) went round {self.cycle_repeats} times "
+                            f"with the same results",
+                            self.cycle_repeats,
+                            self.cycle_repeats,
+                            ("cycle", _rotation(tuple(s._mfp for s in tail[-k:]))),
+                        )
+                    )
+                    break
+        return out
 
     # -------------------------------------------------------------- progress
 
@@ -677,35 +851,64 @@ class Breaker:
         the report. Never raises.
         """
         try:
-            rfp = fingerprint("\x00result", dumps(normalise(result)))
+            masked = mask_volatile(dumps(normalise(result)))
+            rfp = fingerprint("\x00result", masked)
+            dfp = fingerprint("\x00result", mask_digits(masked))
         except Exception:  # pragma: no cover - normalise is defensive already
-            rfp = None
+            rfp = dfp = None
         with self._lock:
             target = step if step is not None else (self._history[-1] if self._history else None)
             if target is None or target.blocked or target.result is not _UNSET:
                 return
             target.result = result
             target._result_fp = rfp
+            target._mresult = rfp
             target._result_novel = rfp is None or rfp not in self._seen_results
+            target._dresult = dfp
+            # The same call again straight after itself (nothing in between,
+            # not even a wait) and only the numbers in its answer changed:
+            # "sent, id 41" then "sent, id 42" is a duplicate side effect, not
+            # news. Only the exact-repeat cap uses this; for every other rule a
+            # changed number is progress.
+            prev = self._last_by_call.get(target._fp)
+            if prev is None or prev.index < target.index:
+                if (
+                    prev is not None
+                    and prev.index == target.index - 1  # straight after it: nothing in between
+                    and dfp is not None
+                    and prev._dresult == dfp
+                    and not target._wait
+                ):
+                    target._digit_only = True
+                if prev is not None or len(self._last_by_call) < _SEEN_CAP:
+                    self._last_by_call[target._fp] = target
             if rfp is not None and len(self._seen_results) < _SEEN_CAP:
                 self._seen_results.add(rfp)
 
     def progress(self) -> None:
         """Tell the breaker the agent made real progress (resets ``no_progress_steps``)."""
         with self._lock:
-            self._stale = 0
+            self._unstale()
             for s in self._history:
                 s._finalized = True
 
     def _finalize_last(self) -> None:
-        for s in self._history:
-            if s._finalized:
-                continue
+        # Steps are finalised in order, so only the newest few can be pending.
+        pending = list(itertools.takewhile(lambda s: not s._finalized, reversed(self._history)))
+        for s in reversed(pending):
             s._finalized = True
-            if s._excluded:
-                continue
+            if s._excluded or s._wait:
+                continue  # neutral: neither progress nor a wasted step
             made_progress = s._result_novel if s.result is not _UNSET else s._novel_call
-            self._stale = 0 if made_progress else self._stale + 1
+            if made_progress:
+                self._unstale()
+            else:
+                self._stale += 1
+
+    def _unstale(self) -> None:
+        self._stale = 0
+        self._warned_since_progress = False
+        self._warned.discard(("no_progress",))  # a later stall is a new loop: warn again
 
     # ------------------------------------------------------------- wrapping
 

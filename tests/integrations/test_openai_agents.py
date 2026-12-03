@@ -83,7 +83,7 @@ def _clear():
 
 
 def test_looping_agent_is_stopped():
-    breaker = Breaker()
+    breaker = Breaker(on_loop="stop")
     agent = Agent(name="a", instructions="x", model=ScriptedModel(lambda n: "weather in Paris"), tools=[search])
     with pytest.raises(Exception) as ei:
         run(agent, breaker)
@@ -98,7 +98,7 @@ def test_looping_agent_is_stopped():
 
 
 def test_arguments_come_from_tool_context():
-    breaker = Breaker(loop_threshold=2)
+    breaker = Breaker(on_loop="stop", loop_threshold=2)
     agent = Agent(name="a", instructions="x", model=ScriptedModel(lambda n: "Weather in  PARIS"), tools=[search])
     with pytest.raises(Exception) as ei:
         run(agent, breaker)
@@ -147,3 +147,16 @@ def test_one_hooks_object_serves_concurrent_runs_separately():
     outs = asyncio.run(go())  # 8 tool calls in total, 2 per run
     assert [o.final_output for o in outs] == ["done"] * 4
     assert hooks.last_breaker.steps == 2 and hooks.breaker.steps == 0
+
+
+def test_default_warns_once_and_the_step_limit_stops_the_loop():
+    seen = []
+    hooks = LoopBreakerHooks(Breaker(max_steps=12, on_warning=seen.append))
+    agent = Agent(name="a", instructions="x", model=ScriptedModel(lambda n: "weather in Paris"), tools=[search])
+    with pytest.raises(Exception) as ei:
+        asyncio.run(Runner.run(agent, "weather?", hooks=hooks, max_turns=50))
+    trip = find_trip(ei.value)
+    assert isinstance(trip, BudgetExceeded) and trip.reason == "steps", repr(ei.value)
+    assert TOOL_RUNS == ["weather in Paris"] * 12
+    assert [(w.kind, w.step.index) for w in seen] == [("repeat", 6)]
+    assert hooks.last_breaker.warnings == seen

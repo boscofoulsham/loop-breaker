@@ -279,3 +279,76 @@ def preview(value: Any, limit: int = 80) -> str:
     if len(text) > limit:
         text = text[: limit - 3] + "..."
     return text
+
+
+# Volatile tokens: parts of a result (or of a note's text) that change on
+# every call without meaning anything new. Masked before results are used as
+# evidence of progress, so "1 failed in 0.43s" and "1 failed in 0.45s" are the
+# same answer. Plain numbers are NOT masked: a progress count going 5, 18, 33
+# is real progress.
+_VOLATILE = [
+    # ISO dates and datetimes, optionally with fraction and zone
+    (re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"), "<time>"),
+    # clock times 10:03, 10:03:07, 10:03:07.123
+    (re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b"), "<time>"),
+    # UUIDs
+    (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<id>"),
+    # message ids like <1eef@mail> or <abc.123@host>
+    (re.compile(r"<[^<>\s@]+@[^<>\s]+>"), "<id>"),
+    # prefixed ids: req_00000aa7, msg-8f3a2b, evt_k3j2h1, run_9921ab
+    (re.compile(r"\b(?:req|request|msg|message|evt|event|trace|span|run|job|txn|ch|pi|in)[_-][0-9A-Za-z]{5,}\b"), "<id>"),
+    # long hex runs (hashes, opaque ids)
+    (re.compile(r"\b[0-9a-f]{12,}\b"), "<id>"),
+    # durations: 0.43s, 12 ms, 3.2 sec, 1.5 seconds, 2 min
+    (re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds|min|mins|minutes)\b"), "<duration>"),
+    # unix timestamps (10 or 13 digits starting 1)
+    (re.compile(r"\b1\d{9}(?:\d{3})?\b"), "<time>"),
+]
+
+
+def mask_volatile(text: str) -> str:
+    """Replace timestamps, durations and ids in ``text`` with placeholders."""
+    for pattern, repl in _VOLATILE:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def mask_digits(text: str) -> str:
+    """Replace every run of digits with ``#`` (after ``mask_volatile``)."""
+    return _DIGITS.sub("#", text)
+
+
+_SHELL_SLEEP = re.compile(r"(?:^|[\s;&|(])(?:sleep\s+\d|Start-Sleep\b|timeout\s+/t\s+\d)|time\.sleep\(|asyncio\.sleep\(|setTimeout\(")
+
+
+# Argument keys that hold something to run. Only these are checked for a
+# sleep, so writing a file whose content calls time.sleep() is not a wait.
+# Claude Code's Bash tool and SWE-agent's bash take "command"; Codex CLI's
+# shell tool takes "command" as an argv list; code-execution tools take "code".
+_COMMAND_KEYS = frozenset({"command", "cmd", "commands", "script", "code", "argv"})
+
+
+def has_shell_sleep(norm: Any) -> bool:
+    """True if a command in the arguments sleeps (``sleep 30 && gh run view``).
+
+    Looks at the arguments when they are a plain string, and at values under
+    command-like keys (``command``, ``cmd``, ``script``, ``code``...) at any depth.
+    """
+
+    def run(v: Any) -> bool:
+        if isinstance(v, str):
+            return bool(_SHELL_SLEEP.search(v))
+        if isinstance(v, list):
+            return any(run(x) for x in v)
+        if isinstance(v, dict):
+            return find(v)
+        return False
+
+    def find(v: Any) -> bool:
+        if isinstance(v, dict):
+            return any(run(x) if str(k).lower() in _COMMAND_KEYS else find(x) for k, x in v.items())
+        if isinstance(v, list):
+            return any(find(x) for x in v)
+        return False
+
+    return run(norm) if isinstance(norm, (str, list)) else find(norm)

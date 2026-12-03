@@ -56,7 +56,7 @@ def _clear():
 
 
 def test_looping_agent_is_stopped_with_our_exception():
-    breaker = Breaker()
+    breaker = Breaker(on_loop="stop")
     agent = make_agent(lambda n: "weather in Paris", breaker)
     with pytest.raises(LoopDetected) as ei:
         agent.run_sync("weather?", usage_limits=NO_LIMITS)
@@ -132,3 +132,15 @@ def test_default_gives_each_run_its_own_copy_and_exposes_the_last_one():
         assert agent.run_sync("hi").output == "done"
     assert template.steps == 0 and template.tripped is None
     assert cap.last_breaker is not template and cap.last_breaker.steps == 2
+
+
+def test_default_warns_once_and_the_step_limit_stops_the_loop():
+    seen = []
+    breaker = Breaker(max_steps=12, on_warning=seen.append)
+    agent = make_agent(lambda n: "weather in Paris", breaker)
+    with pytest.raises(BudgetExceeded) as ei:
+        agent.run_sync("weather?", usage_limits=NO_LIMITS)
+    assert ei.value.reason == "steps"
+    assert TOOL_RUNS == ["weather in Paris"] * 12
+    assert [(w.kind, w.step.index) for w in seen] == [("repeat", 6)]
+    assert breaker.warnings == seen

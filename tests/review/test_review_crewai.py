@@ -76,7 +76,7 @@ def _clear():
 
 
 def test_native_function_calling_loop_is_stopped():
-    breaker = Breaker(loop_threshold=4)  # builder: default is now 5
+    breaker = Breaker(on_loop="stop", loop_threshold=4)  # builder: default is now 5
     with guard(breaker):
         with pytest.raises(Exception) as ei:
             kickoff(lambda n: [("search", {"query": "paris"})])

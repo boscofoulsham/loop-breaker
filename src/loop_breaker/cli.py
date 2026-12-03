@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -18,21 +19,27 @@ EXAMPLE = Path(__file__).parent / "examples" / "claude_stream.jsonl"
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_TRIPPED = 2
+EXIT_WARNED = 3
 
 
 def _limit_args(p: argparse.ArgumentParser) -> None:
-    g = p.add_argument_group("limits (all optional)")
+    g = p.add_argument_group("hard limits (always stop the run; all off by default)")
     g.add_argument("--max-steps", type=int, help="tool calls allowed")
     g.add_argument("--max-seconds", type=float, help="wall time allowed (uses timestamps in the file)")
     g.add_argument("--max-tokens", type=int, help="input + output tokens allowed")
     g.add_argument("--max-cost-usd", type=float, help="spend allowed in USD")
-    g.add_argument("--loop-window", type=int, default=20, help="recent calls compared (default 20)")
-    g.add_argument("--loop-threshold", type=int, default=6, help="similar calls that count as a loop (default 6, 0 = off)")
-    g.add_argument("--similarity", type=float, default=0.85, help="0-1, how alike args must be (default 0.85)")
-    g.add_argument("--no-progress-steps", type=int, help="stop after N steps with no new results")
-    g.add_argument("--exclude-tool", action="append", default=[], metavar="NAME", help="never treat NAME as a loop (repeatable)")
-    g.add_argument("--ignore-arg-key", action="append", default=[], metavar="KEY", help="drop KEY before comparing args (repeatable)")
     g.add_argument("--price", nargs=2, type=float, metavar=("IN", "OUT"), help="USD per million input/output tokens")
+    d = p.add_argument_group("loop detection (a heuristic: warns by default)")
+    d.add_argument("--on-loop", choices=["warn", "stop"], default="warn", help="warn (default) or stop on a loop signal")
+    d.add_argument("--loop-window", type=int, help="steps to look back over (default: the whole run)")
+    d.add_argument("--loop-threshold", type=int, default=6, help="near-identical calls that count as a repeat (default 6, 0 = off)")
+    d.add_argument("--similarity", type=float, default=0.85, help="0-1, how alike args must be (default 0.85)")
+    d.add_argument("--max-exact-repeats", type=int, default=10, help="identical calls since anything new (default 10, 0 = off)")
+    d.add_argument("--cycle-repeats", type=int, default=3, help="rounds of a 2-4 call cycle (default 3, 0 = off)")
+    d.add_argument("--no-progress-steps", type=int, default=0, help="steps in a row with nothing new (default 0 = off)")
+    d.add_argument("--exclude-tool", action="append", default=[], metavar="NAME", help="never treat NAME as a loop (repeatable)")
+    d.add_argument("--wait-tool", action="append", default=None, metavar="NAME", help="a tool that only waits (repeatable; replaces the default list)")
+    d.add_argument("--ignore-arg-key", action="append", default=[], metavar="KEY", help="drop KEY before comparing args (repeatable)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -49,6 +56,9 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser(
         "replay",
         help="replay a recorded run (Claude Code stream-json or a generic JSONL trace) and show where it would have stopped",
+        description="Replay a recorded run and show where loop-breaker would have warned or stopped. "
+        "Exit codes: 0 nothing found, 2 would have stopped, 3 loop warnings only (would have "
+        "stopped with --on-loop stop), 1 error.",
     )
     r.add_argument("file", nargs="?", help="JSONL file, or - for stdin")
     r.add_argument(
@@ -100,6 +110,7 @@ def _cmd_replay(a: argparse.Namespace) -> int:
 
     try:
         clock = ReplayClock()
+        extra = {} if a.wait_tool is None else {"wait_tools": a.wait_tool}
         breaker = Breaker(
             max_steps=a.max_steps,
             max_seconds=a.max_seconds,
@@ -108,9 +119,13 @@ def _cmd_replay(a: argparse.Namespace) -> int:
             loop_window=a.loop_window,
             loop_threshold=a.loop_threshold or None,
             similarity=a.similarity,
-            no_progress_steps=a.no_progress_steps,
+            on_loop=a.on_loop,
+            max_exact_repeats=a.max_exact_repeats or None,
+            cycle_repeats=a.cycle_repeats or None,
+            no_progress_steps=a.no_progress_steps or None,
             exclude_tools=a.exclude_tool,
             ignore_arg_keys=a.ignore_arg_key,
+            **extra,
             price_per_mtok=tuple(a.price) if a.price else None,
             name=label,
             clock=clock,
@@ -132,14 +147,31 @@ def _cmd_replay(a: argparse.Namespace) -> int:
     else:
         print(f"replayed {fmt} trace: {result.tool_calls_in_file} tool calls in file")
         if result.trip is not None:
-            blocked = report.blocked.index if report.blocked else report.steps
-            print(f"would have stopped before tool call {blocked} of {result.tool_calls_in_file}")
+            # A budget can also run out on a model call, between tool calls:
+            # then the next tool call is the one that wouldn't have run.
+            nxt = report.blocked.index if report.blocked else report.steps + 1
+            if nxt <= result.tool_calls_in_file:
+                print(f"would have stopped before tool call {nxt} of {result.tool_calls_in_file}")
+            else:
+                print(f"would have stopped after the last tool call ({result.tool_calls_in_file})")
+        elif breaker.warnings:
+            first = breaker.warnings[0].step.index
+            n = len(breaker.warnings)
+            print(
+                f"would have warned {n} time{'s' if n != 1 else ''}; "
+                f"with --on-loop stop it would have stopped before tool call {first} of {result.tool_calls_in_file}"
+            )
         print(report)
-    return EXIT_TRIPPED if result.trip is not None else EXIT_OK
+    if result.trip is not None:
+        return EXIT_TRIPPED
+    return EXIT_WARNED if breaker.warnings else EXIT_OK
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
+    # The CLI prints warnings itself; keep the library's log records quiet.
+    logging.getLogger("loop_breaker").addHandler(logging.NullHandler())
+    logging.getLogger("loop_breaker").propagate = False
     try:
         if a.command == "demo":
             from .demo import main as demo_main

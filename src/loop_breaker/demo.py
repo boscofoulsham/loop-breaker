@@ -30,8 +30,23 @@ def scripted_model() -> Iterator[tuple[str, dict[str, str]]]:
         yield "search", {"query": q}
 
 
+MAX_TURNS = 1000  # backstop: the toy agent never stops by itself
+
+
 def run_toy_agent(breaker: Breaker, say: Callable[[str], None] = print) -> BreakerTripped:
-    """Run the toy agent under ``breaker`` until the breaker stops it."""
+    """Run the toy agent under ``breaker`` until the breaker stops it.
+
+    Loop detection only warns by default, so the breaker needs a hard limit
+    (``max_steps``, ``max_seconds``, ``max_tokens`` or ``max_cost_usd``) or
+    ``on_loop="stop"`` to ever stop this agent. Without one this raises
+    ``ValueError`` straight away instead of running forever.
+    """
+    hard = (breaker.max_steps, breaker.max_seconds, breaker.max_tokens, breaker.max_cost_usd)
+    if breaker.on_loop != "stop" and all(v is None for v in hard):
+        raise ValueError(
+            "the toy agent loops forever and loop detection only warns by default: "
+            "give the Breaker a hard limit (e.g. max_steps=12) or on_loop=\"stop\""
+        )
 
     @breaker.guard
     def search(query: str) -> str:
@@ -40,7 +55,7 @@ def run_toy_agent(breaker: Breaker, say: Callable[[str], None] = print) -> Break
     model = scripted_model()
     try:
         with breaker:
-            for turn in itertools.count(1):
+            for turn in range(1, MAX_TURNS + 1):
                 breaker.check()  # before each model call
                 tool, args = next(model)
                 breaker.record_usage(input_tokens=900 + 120 * turn, output_tokens=35)
@@ -48,11 +63,17 @@ def run_toy_agent(breaker: Breaker, say: Callable[[str], None] = print) -> Break
                 search(**args)
     except BreakerTripped as trip:
         return trip
-    raise AssertionError("unreachable: the toy agent loops forever")
+    raise RuntimeError(f"the breaker didn't stop the toy agent within {MAX_TURNS} turns")
 
 
 def main(say: Callable[[str], None] = print) -> BreakerTripped:
-    breaker = Breaker(max_steps=25, max_tokens=60_000, price_per_mtok=(3.0, 15.0), name="toy-agent")
+    breaker = Breaker(
+        max_steps=12,
+        max_tokens=60_000,
+        price_per_mtok=(3.0, 15.0),
+        name="toy-agent",
+        on_warning=lambda w: say(f"  ! {w.message}"),
+    )
     trip = run_toy_agent(breaker, say)
     say("")
     say(str(trip))

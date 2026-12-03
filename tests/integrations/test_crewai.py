@@ -66,7 +66,7 @@ def _clear():
 
 
 def test_looping_crew_is_stopped():
-    breaker = Breaker()
+    breaker = Breaker(on_loop="stop")
     with guard(breaker):
         with pytest.raises(Exception) as ei:
             kickoff(lambda n: "weather in Paris")
@@ -134,3 +134,20 @@ def test_token_budget_crossed_on_the_final_answer_still_raises():
         with pytest.raises(Exception) as ei:
             kickoff(lambda n: "weather in Paris" if n == 1 else None)
     assert find_trip(ei.value).reason == "tokens"
+
+
+def test_default_warns_once_and_the_step_limit_stops_the_loop():
+    # CrewAI 1.15 ends a run by itself after 6 identical calls in a row, so
+    # this loop alternates two spellings of one query: CrewAI sees different
+    # inputs, loop-breaker sees the same call.
+    seen = []
+    with guard(Breaker(max_steps=12, on_warning=seen.append)) as hooks:
+        with pytest.raises(Exception) as ei:
+            kickoff(lambda n: "weather in Paris" if n % 2 else "Weather in Paris?")
+    trip = find_trip(ei.value)
+    assert isinstance(trip, BudgetExceeded) and trip.reason == "steps", repr(ei.value)
+    assert trip.report.steps == 12
+    # CrewAI appends its tool list to every 3rd observation, so the 3rd answer
+    # is new; counting restarts after it and the 6th match is call 9.
+    assert [(w.kind, w.step.index) for w in seen] == [("repeat", 9)]
+    assert hooks.last_breaker.warnings == seen

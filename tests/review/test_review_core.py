@@ -98,7 +98,7 @@ def test_offset_paging_with_real_numbers_is_fine():
 
 
 def test_dict_key_order_does_not_matter_at_any_depth():
-    b = Breaker(loop_threshold=2)
+    b = Breaker(on_loop="stop", loop_threshold=2)
     b.step("t", {"a": {"x": 1, "y": [1, {"p": 1, "q": 2}]}, "b": 2})
     with pytest.raises(LoopDetected):
         b.step("t", {"b": 2, "a": {"y": [1, {"q": 2, "p": 1}], "x": 1}})
@@ -120,7 +120,7 @@ def test_int_and_equal_float_are_different_calls():
 
 
 def test_float_rounding_merges_tiny_differences():
-    b = Breaker(loop_threshold=2)
+    b = Breaker(on_loop="stop", loop_threshold=2)
     b.step("t", {"x": 0.1 + 0.2})
     with pytest.raises(LoopDetected):
         b.step("t", {"x": 0.3})
@@ -204,7 +204,7 @@ def test_huge_args_are_fast_enough():
 
 
 def test_huge_identical_args_still_loop():
-    b = Breaker(loop_threshold=4)  # builder: default is now 5
+    b = Breaker(on_loop="stop", loop_threshold=4)  # builder: default is now 5
     big = {"content": "y" * 500_000}
     for _ in range(3):
         b.step("write", big)
@@ -255,7 +255,7 @@ def test_bug_cost_exactly_at_limit_trips_due_to_float_sum():
 def test_loop_threshold_boundary_and_window_edge():
     # builder (round 2): fillers repeat one call, so they aren't progress;
     # a new filler call would now reset the count by design
-    b = Breaker(loop_window=5, loop_threshold=3, exclude_tools=["filler"])
+    b = Breaker(on_loop="stop", loop_window=5, loop_threshold=3, max_exact_repeats=5, exclude_tools=["filler"])
     b.step("a", 1)
     for i in range(3):
         b.step("filler", 0)
@@ -273,7 +273,7 @@ def test_loop_threshold_boundary_and_window_edge():
 
 def test_reset_clears_trip_history_and_clock():
     c = Clock()
-    b = Breaker(max_seconds=10, clock=c, loop_threshold=4)  # builder: default is now 5
+    b = Breaker(on_loop="stop", max_seconds=10, clock=c, loop_threshold=4)  # builder: default is now 5
     for _ in range(3):
         b.step("t", 1)
     with pytest.raises(LoopDetected):
@@ -299,7 +299,7 @@ def test_bug_reusing_a_breaker_for_a_second_run_inherits_the_first_runs_clock():
 
 
 def test_with_block_restarts_nothing_and_exit_does_not_swallow():
-    b = Breaker(loop_threshold=2)
+    b = Breaker(on_loop="stop", loop_threshold=2)
     with pytest.raises(LoopDetected):
         with b:
             b.step("t", 1)
@@ -310,7 +310,7 @@ def test_with_block_restarts_nothing_and_exit_does_not_swallow():
 
 
 def test_concurrent_identical_steps_allow_exactly_threshold_minus_one():
-    b = Breaker(loop_threshold=4)
+    b = Breaker(on_loop="stop", loop_threshold=4)
     ok, tripped = [], []
     start = threading.Barrier(32)
 
@@ -384,7 +384,7 @@ def test_concurrent_steps_over_budget_trip_once_with_same_exception():
 
 
 def test_async_guard_concurrent_gather_blocks_the_fourth():
-    b = Breaker(loop_threshold=4)  # builder: default is now 5
+    b = Breaker(on_loop="stop", loop_threshold=4)  # builder: default is now 5
     runs = []
 
     @b.guard
@@ -423,7 +423,7 @@ def test_bug_guard_on_async_callable_object_records_a_coroutine():
 
 
 def test_bug_guard_does_not_apply_defaults_so_equivalent_calls_differ():
-    b = Breaker(loop_threshold=2)
+    b = Breaker(on_loop="stop", loop_threshold=2)
 
     @b.guard
     def search(q, limit=10):
@@ -439,7 +439,7 @@ def test_bug_guard_does_not_apply_defaults_so_equivalent_calls_differ():
 
 def test_find_trip_ignores_a_stale_trip_in_context():
     # A trip that was handled earlier shouldn't be blamed for an unrelated error.
-    b = Breaker(loop_threshold=2)
+    b = Breaker(on_loop="stop", loop_threshold=2)
     b.step("t", 1)
     try:
         try:
@@ -470,7 +470,7 @@ B = {"query": "quarterly revenue figure for the ACME corp annual report"}
 def test_similarity_threshold_is_inclusive():
     s = _sim(A, B)
     assert 0.5 < s < 0.95
-    b = Breaker(loop_threshold=2, similarity=s)
+    b = Breaker(on_loop="stop", loop_threshold=2, similarity=s)
     b.step("search", A)
     with pytest.raises(LoopDetected):
         b.step("search", B)
@@ -497,7 +497,7 @@ def test_default_similarity_matches_a_pair_at_0_86_and_not_one_at_0_84():
         if far is None and 0.75 < s < 0.85:
             far = cand
     assert near and far
-    b = Breaker(loop_threshold=2)
+    b = Breaker(on_loop="stop", loop_threshold=2)
     b.step("s", {"q": base})
     b.step("s", far)
     assert b.tripped is None

@@ -49,8 +49,9 @@ DOCUMENTED_MISS = {"L2 search that only adds filler words, always empty"}  # REA
 
 
 def run_trace(trace, **limits):
-    """1-based index of the blocked call, or None if the breaker never trips."""
-    b = Breaker(**limits)
+    """1-based index of the blocked call, or None if the breaker never trips.
+    Builder (round 3): loop detection warns by default; traces measure stop mode."""
+    b = Breaker(**{"on_loop": "stop", **limits})
     for i, (tool, args, result) in enumerate(trace, 1):
         try:
             s = b.step(tool, args)
@@ -81,15 +82,23 @@ def test_new_loop_is_caught(name):
 )
 def test_exact_repeat_loop_with_changing_result_is_caught(name):
     # Same tool, same arguments, 20 times; each result carries a fresh id.
-    # The exact-repeat cap (max_exact_repeats=10) stops it whatever came back.
-    assert run_trace(NEW_LOOPS[name]) == 10
+    # Builder (round 3): ids are masked before results are compared, so the
+    # answers are the same and the 6th call is a plain repeat. The exact-repeat
+    # cap still catches it on its own at the 10th.
+    assert run_trace(NEW_LOOPS[name]) == 6
     assert run_trace(NEW_LOOPS[name], no_progress_steps=6) is not None
-    assert run_trace(NEW_LOOPS[name], max_exact_repeats=None) is None  # the cap is what catches it
+    assert run_trace(NEW_LOOPS[name], loop_threshold=None) == 10
 
 
 @pytest.mark.xfail(strict=True, reason="documented limit: similarity is cheap string matching")
 def test_filler_word_search_loop_is_caught():
     assert run_trace(NEW_LOOPS["L2 search that only adds filler words, always empty"]) is not None
+
+
+def test_filler_word_search_loop_is_caught_with_no_progress_steps():
+    # Builder (round 3): the calls never match each other, but nothing new
+    # comes back, so the opt-in no_progress_steps catches it.
+    assert run_trace(NEW_LOOPS["L2 search that only adds filler words, always empty"], no_progress_steps=10) == 12
 
 
 def test_default_threshold_on_the_combined_trace_set():
@@ -158,7 +167,7 @@ def _replay(tmp_path, name, data: bytes):
 def test_replay_crlf_file_is_read(tmp_path):
     line = b'{"tool":"search","args":{"q":"x"},"result":"none"}\r\n'
     r = _replay(tmp_path, "crlf.jsonl", line * 6)
-    assert r.returncode == 2, r.stdout + r.stderr
+    assert r.returncode == 3, r.stdout + r.stderr  # round 3: 3 = loop warning (warn is the default)
 
 
 def test_replay_pretty_printed_json_is_an_error(tmp_path):
@@ -171,7 +180,7 @@ def test_replay_utf8_bom_keeps_the_first_event(tmp_path):
     # the file is read as utf-8-sig. (6 calls: the default threshold is now 6.)
     line = b'{"tool":"search","args":{"q":"x"},"result":"none"}\n'
     r = _replay(tmp_path, "bom.jsonl", b"\xef\xbb\xbf" + line * 6)
-    assert r.returncode == 2, r.stdout + r.stderr
+    assert r.returncode == 3, r.stdout + r.stderr  # round 3: 3 = loop warning
     assert "6 tool calls in file" in r.stdout
 
 
@@ -247,7 +256,7 @@ def test_langgraph_abandoned_stream_does_not_block_the_next_reset():
 def test_langgraph_same_callback_after_a_trip_serves_a_normal_run():
     from loop_breaker.langgraph import LoopBreakerCallback
 
-    cb = LoopBreakerCallback(Breaker())
+    cb = LoopBreakerCallback(Breaker(on_loop="stop"))
     app = _lg_app()
     with pytest.raises(LoopDetected):
         app.invoke({"messages": [("user", "loop")]}, config={"callbacks": [cb], "recursion_limit": 100})
@@ -274,7 +283,7 @@ def test_bug_langgraph_readme_pattern_one_looping_request_kills_a_concurrent_nor
     # In a server, two requests overlap: one loops, one is normal.
     from loop_breaker.langgraph import LoopBreakerCallback
 
-    breaker = Breaker()
+    breaker = Breaker(on_loop="stop")
     app = _lg_app()
 
     async def go():
@@ -338,7 +347,7 @@ def test_pydantic_ai_concurrent_runs_are_isolated_and_only_the_loop_is_stopped()
 
     # 5 normal runs x 3 identical searches = 15 identical calls in flight, plus
     # one run that loops. max_steps=8 would trip if steps were shared.
-    agent = _pai_agent(LoopBreakerCapability(Breaker(max_steps=8)))
+    agent = _pai_agent(LoopBreakerCapability(Breaker(on_loop="stop", max_steps=8)))
 
     async def go():
         prompts = ["a", "b", "loop", "c", "d", "e"]
@@ -441,7 +450,7 @@ def test_bug_openai_agents_shared_hooks_let_a_concurrent_loop_run_forever():
 
     looping, normal, *_ = _oai()
     OAI_RUNS.clear()
-    hooks = LoopBreakerHooks(Breaker())
+    hooks = LoopBreakerHooks(Breaker(on_loop="stop"))
 
     async def go():
         return await asyncio.gather(
@@ -462,7 +471,7 @@ def test_bug_openai_agents_readme_pattern_one_looping_request_kills_a_concurrent
     from loop_breaker.openai_agents import LoopBreakerHooks
 
     looping, normal, *_ = _oai()
-    breaker = Breaker()
+    breaker = Breaker(on_loop="stop")
 
     async def go():
         return await asyncio.gather(
@@ -494,7 +503,7 @@ def test_openai_agents_handoff_does_not_reset_the_breaker():
 
     first = Agent(name="first", instructions="x", model=Scripted(first_script), tools=[search], handoffs=[second])
     with pytest.raises(Exception) as ei:
-        asyncio.run(Runner.run(first, "q", hooks=LoopBreakerHooks(Breaker()), max_turns=30))
+        asyncio.run(Runner.run(first, "q", hooks=LoopBreakerHooks(Breaker(on_loop="stop")), max_turns=30))
     assert isinstance(find_trip(ei.value), LoopDetected)
     assert OAI_RUNS.count("stuck") == 5  # builder: default threshold is now 6
 

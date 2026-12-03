@@ -256,9 +256,209 @@ REVIEW_LOOPS: dict[str, Trace] = {
 }
 
 
+# --- written by the independent reviewer (round 3) ---
+
+def pytest_out(failed: int, passed: int, secs: float) -> str:
+    # pytest always ends with a duration, so its output changes on every run
+    head = f"{failed} failed, {passed} passed" if failed else f"{passed} passed"
+    return f"FAILED tests/test_parser.py::test_edge - AssertionError\n==== {head} in {secs:.2f}s ===="
+
+
+JOBS = ["Data Eng", "SRE", "PM", "ML Eng", "Designer", "Analyst", "QA", "DevRel", "CTO", "Sales", "Support"]
+SEARCHES = [
+    "EU AI Act general purpose model obligations", "EU AI Act GPAI code of practice", "EU AI Act 2024 timeline",
+    "EU AI Act 2025 timeline", "EU AI Act 2026 timeline", "EU AI Act fines turnover", "EU AI Act high-risk annex III",
+    "EU AI Act transparency article 50", "UK AI regulation white paper", "UK AI bill 2025", "US AI executive order 2023",
+    "US AI executive order 2025", "California SB 1047 veto", "California SB 53", "Colorado AI Act delay",
+    "China generative AI measures", "Japan AI promotion act", "Korea AI basic act", "Canada AIDA status",
+    "Brazil AI bill PL 2338", "OECD AI principles update", "G7 Hiroshima process code", "ISO 42001 certification",
+    "NIST AI RMF generative profile",
+]
+
+REVIEW3_NORMAL: dict[str, Trace] = {
+    # SWE-agent: run reproduce.py after every edit; the traceback moves as the bug is narrowed down.
+    "N11 SWE-agent: edit, then `python reproduce.py`, 11 rounds": [
+        s
+        for i in range(11)
+        for s in [
+            (
+                "str_replace_editor",
+                {"command": "str_replace", "path": "/repo/src/parser.py", "old_str": f"tok{i}", "new_str": f"tok{i + 1}"},
+                f"The file /repo/src/parser.py has been edited (line {40 + i})",
+            ),
+            ("bash", {"command": "python reproduce.py"}, f"IndexError at parser.py:{40 + i}" if i < 10 else "OK: parsed 3 records"),
+        ]
+    ],
+    # Claude Code: Read, Edit, pytest; one failure fixed per round.
+    "N12 Claude Code: Read/Edit/pytest, fixing failures one by one": [
+        s
+        for i in range(8)
+        for s in [
+            ("Read", {"file_path": f"/work/app/src/mod{i}.py"}, f"<mod{i} source>"),
+            ("Edit", {"file_path": f"/work/app/src/mod{i}.py", "old_string": "return None", "new_string": f"return value_{i}"}, "The file has been updated."),
+            ("Bash", {"command": "pytest -q", "description": "Run tests"}, pytest_out(7 - i, 30 + i, 1.1 + i * 0.07)),
+        ]
+    ],
+    # Computer use: an action, then a screenshot to see what happened; every screenshot differs.
+    "N13 computer use: act, then screenshot, 12 times": [
+        s
+        for i in range(12)
+        for s in [
+            ("computer", {"action": "left_click", "coordinate": [200 + 37 * i, 310 + 11 * i]}, "clicked"),
+            ("computer", {"action": "screenshot"}, f"<png {i:04d} {'abcdefghijkl'[i]}...>"),
+        ]
+    ],
+    # Data pipeline: profile tables, submit a query, poll it while progress climbs.
+    "N14 data pipeline: profile 6 tables, then poll a query with progress": (
+        [
+            s
+            for t in ["orders", "customers", "line_items", "payments", "refunds", "shipments"]
+            for s in [
+                ("describe_table", {"table": f"analytics.{t}"}, f"{t}: 12 columns"),
+                ("run_sql", {"sql": f"SELECT COUNT(*) FROM analytics.{t}"}, f"{len(t) * 1000} rows"),
+            ]
+        ]
+        + [("submit_query", {"sql": "SELECT * FROM analytics.orders JOIN analytics.payments USING (order_id)"}, {"query_id": "q_81"})]
+        + [("get_query_status", {"query_id": "q_81"}, {"state": "RUNNING", "progress": p}) for p in (5, 18, 33, 52, 71, 90)]
+        + [("get_query_status", {"query_id": "q_81"}, {"state": "DONE", "progress": 100})]
+    ),
+    # Long research run: 24 searches (some differ only by a year) and 12 page fetches.
+    "N15 research run: 24 searches + 12 fetches": [
+        s
+        for i, q in enumerate(SEARCHES)
+        for s in [
+            ("web_search", {"query": q, "num_results": 10}, f"10 results for {q!r}: ..."),
+            *([("fetch_url", {"url": f"https://example.org/source/{i}"}, f"<article {i} text ...>")] if i % 2 == 0 else []),
+        ]
+    ],
+    # Polling CI from a shell without a wait tool (Claude Code has none; the sleep is in the command).
+    "N16 poll CI from the shell: `sleep 30 && gh run view`, in_progress x6, then success": [
+        (
+            "Bash",
+            {"command": "sleep 30 && gh run view 9921 --json status,conclusion", "description": "Check CI"},
+            '{"conclusion":"","status":"in_progress"}' if k < 6 else '{"conclusion":"success","status":"completed"}',
+        )
+        for k in range(7)
+    ],
+    # A long job whose status includes elapsed time (what README Limits advises), polled 14 times.
+    "N17 poll a fine-tuning job whose status includes elapsed time, 14 polls": [
+        ("get_job", {"job_id": "ft-abc123"}, {"status": "running" if k < 13 else "succeeded", "elapsed_s": 6 * k}) for k in range(14)
+    ],
+    # Data pipeline reading a queue through a stateful, argument-less tool.
+    "N18 data pipeline: fetch_next_batch() 12 times, every batch different": [
+        ("fetch_next_batch", {}, [{"id": f"evt_{k}_{j}", "type": ["click", "view", "buy"][(k + j) % 3]} for j in range(3)])
+        for k in range(12)
+    ],
+    # browser-use style scraping: extract the page, click the Next button (same index), 11 pages.
+    "N19 browser agent scrapes 11 result pages": [
+        s
+        for p in range(1, 12)
+        for s in [
+            ("extract_content", {"goal": "list job titles and companies"}, f"page {p}: 25 jobs, first: {JOBS[p - 1]} at ..."),
+            ("click_element_by_index", {"index": 42}, "Clicked button with index 42: Next"),
+        ]
+    ],
+    # Support agent working through 6 customers.
+    "N20 support agent: customer, orders, email for 6 customers": [
+        s
+        for c in ["cus_Aa", "cus_Bb", "cus_Cc", "cus_Dd", "cus_Ee", "cus_Ff"]
+        for s in [
+            ("lookup_customer", {"email": f"{c[4:].lower()}@example.com"}, {"id": c}),
+            ("list_orders", {"customer_id": c, "status": "delivered"}, f"3 orders for {c}"),
+            ("send_email", {"to": f"{c[4:].lower()}@example.com", "template": "refund_update"}, f"sent <{c}@mail>"),
+        ]
+    ],
+}
+
+
+def _l7(rounds=15):
+    return [
+        s
+        for i in range(rounds)
+        for s in [
+            ("Read", {"file_path": "/work/app/src/cart.py"}, "def total(items):\n    return sum(i.price for i in items)\n"),
+            (
+                "Edit",
+                {"file_path": "/work/app/src/cart.py", "old_string": "return sum(i.price)", "new_string": "return sum(i.price * i.qty)"},
+                "<tool_use_error>String to replace not found in file.</tool_use_error>",
+            ),
+            ("Bash", {"command": "pytest -q tests/test_cart.py", "description": "Run cart tests"}, pytest_out(1, 11, 0.41 + 0.013 * i)),
+        ]
+    ]
+
+
+def _l9(rounds=8):
+    qs = ["redis connection refused docker", "Redis connection refused Docker", "redis connection refused docker?"]
+    return [("search", {"query": q}, {"results": [], "request_id": f"req_{i:06d}"}) for i, q in enumerate(qs * rounds)]
+
+
+REVIEW3_LOOPS: dict[str, Trace] = {
+    "L6 alternates two calls with the same answers": [
+        s
+        for _ in range(12)
+        for s in [
+            ("read_file", {"path": "deploy/values.yaml"}, "image: api:1.4.2\nreplicas: 2"),
+            ("grep", {"pattern": "REDIS_URL", "path": "deploy"}, "no matches"),
+        ]
+    ],
+    "L7 Read/Edit/pytest cycle that never lands; pytest prints a new duration": _l7(),
+    "L8 alternates two calls, both results timestamped": [
+        s
+        for i in range(12)
+        for s in [
+            ("get_logs", {"service": "api", "lines": 20}, f"[2026-12-01T10:{i:02d}:07Z] ERROR redis: connection refused"),
+            ("restart_service", {"service": "api"}, f"api restarted at 2026-12-01T10:{i:02d}:31Z"),
+        ]
+    ],
+    "L9 rephrased search (case/punctuation); results carry a request id": _l9(),
+    "L10 timestamped note each turn, then the same failing fetch and parse": [
+        s
+        for i in range(15)
+        for s in [
+            ("write_note", {"text": f"[10:{i:02d}] retrying export download"}, "saved"),
+            ("http_get", {"url": "https://api.example.com/v1/export/latest"}, "403 Forbidden"),
+            ("parse_csv", {"path": "/tmp/export.csv"}, "error: file is empty"),
+        ]
+    ],
+}
+
+# --- written by the builder in round 3, after the redesign ---
+# Batches of different side effects that each get the same acknowledgement
+# (why no_progress_steps is off by default), and duplicate side effects whose
+# answer carries a new number each time (what the exact-repeat cap is for).
+
+BUILDER3_NORMAL: dict[str, Trace] = {
+    "B1 scaffold a project: write 15 files, each answers ok": [
+        ("write_file", {"path": f"src/pkg/{m}.py", "content": f'"""{m}."""\n'}, "ok")
+        for m in ["api", "cli", "config", "db", "errors", "jobs", "log", "models", "routes", "schemas", "auth", "cache", "mail", "queue", "util"]
+    ],
+    "B2 send a welcome email to 15 new users": [
+        ("send_email", {"to": f"{u}@example.com", "template": "welcome"}, {"status": "sent"})
+        for u in ["ana", "ben", "cai", "dev", "eli", "fay", "gus", "hal", "ivy", "jo", "kim", "lee", "max", "ned", "oz"]
+    ],
+    "B3 label 15 issues, no result recorded": [("add_label", {"issue": 100 + i, "label": "triaged"}, None) for i in range(15)],
+    "B4 poll a job with a wait tool, progress climbing, 30 polls": [
+        s
+        for k in range(30)
+        for s in [("wait", {"seconds": 20}, "waited"), ("get_job", {"id": "exp-7"}, {"state": "running", "done": 3 * k, "total": 90})]
+    ],
+}
+
+BUILDER3_LOOPS: dict[str, Trace] = {
+    "B5 creates the same issue again and again; the number goes up": [
+        ("create_issue", {"repo": "acme/api", "title": "Login fails on Safari", "body": "Steps: ..."}, {"number": 812 + i, "url": f"https://github.com/acme/api/issues/{812 + i}"})
+        for i in range(20)
+    ],
+    "B6 sends the same email again and again; the message number goes up": [
+        ("send_email", {"to": "ops@example.com", "subject": "Deploy finished", "body": "api v2 is live"}, f"sent, message 4410{i:02d}")
+        for i in range(20)
+    ],
+}
+
+
 def run(trace: Trace, **limits: Any) -> int | None:
-    """Return the 1-based index of the blocked call, or None if it never trips."""
-    b = Breaker(**limits)
+    """Stop mode: the 1-based index of the blocked call, or None if it never trips."""
+    b = Breaker(**{"on_loop": "stop", **limits})
     for i, (tool, args, result) in enumerate(trace, 1):
         try:
             s = b.step(tool, args)
@@ -269,26 +469,52 @@ def run(trace: Trace, **limits: Any) -> int | None:
     return None
 
 
-def table(thresholds=(4, 5, 6, 7, 8)) -> str:
-    normal = {**NORMAL, **REVIEW_NORMAL}
-    loops = {**LOOPS, **REVIEW_LOOPS}
+SETS = [
+    ("builder", NORMAL, LOOPS),
+    ("review 2", REVIEW_NORMAL, REVIEW_LOOPS),
+    ("review 3", REVIEW3_NORMAL, REVIEW3_LOOPS),
+    ("builder, round 3", BUILDER3_NORMAL, BUILDER3_LOOPS),
+]
+
+
+def run_warn(trace: Trace, **limits: Any) -> tuple[int | None, int]:
+    """Default mode: (index of a hard-limit stop or None, number of warnings)."""
+    b = Breaker(**limits)
+    for i, (tool, args, result) in enumerate(trace, 1):
+        try:
+            s = b.step(tool, args)
+        except LoopDetected:  # pragma: no cover - can't happen in warn mode
+            return i, len(b.warnings)
+        if result is not None:
+            b.record_result(result, s)
+    return None, len(b.warnings)
+
+
+def table() -> str:
+    """The README table. A warning at the defaults is exactly a stop with
+    ``on_loop="stop"`` (the first warning is where stop mode stops), so one
+    column covers both."""
     rows = [
-        "| loop_threshold | false positives: builder's 14 | reviewer's 10 | all 24 | loops caught (of 11) | avg calls run before a caught loop is stopped |",
+        "| trace set | normal traces | flagged (false positives) | loops | caught | calls before a loop is flagged (avg) |",
         "|---|---|---|---|---|---|",
     ]
-    for t in thresholds:
-        fp_b = sum(1 for tr in NORMAL.values() if run(tr, loop_threshold=t))
-        fp_r = sum(1 for tr in REVIEW_NORMAL.values() if run(tr, loop_threshold=t))
-        hits = [c for c in (run(tr, loop_threshold=t) for tr in loops.values()) if c]
-        avg = sum(c - 1 for c in hits) / len(hits) if hits else float("nan")
-        rows.append(
-            f"| {t}{' (default)' if t == 6 else ''} | {fp_b} | {fp_r} | {fp_b + fp_r} | {len(hits)} | {avg:.1f} |"
-        )
+    totals: list[Any] = [0, 0, 0, 0, []]
+    for label, normal, loops in SETS:
+        flagged = sum(1 for tr in normal.values() if run(tr) is not None)
+        hits = [h for h in (run(tr) for tr in loops.values()) if h]
+        avg = sum(h - 1 for h in hits) / len(hits) if hits else float("nan")
+        rows.append(f"| {label} | {len(normal)} | {flagged} | {len(loops)} | {len(hits)} | {avg:.1f} |")
+        for k, v in enumerate((len(normal), flagged, len(loops), len(hits))):
+            totals[k] += v
+        totals[4].extend(hits)
+    avg = sum(h - 1 for h in totals[4]) / len(totals[4])
+    rows.append(f"| **all** | {totals[0]} | {totals[1]} | {totals[2]} | {totals[3]} | {avg:.1f} |")
     return "\n".join(rows)
 
 
 if __name__ == "__main__":
     print(table())
     print()
-    for name, tr in {**NORMAL, **REVIEW_NORMAL, **LOOPS, **REVIEW_LOOPS}.items():
-        print(f"{name}: {run(tr)}")
+    for label, normal, loops in SETS:
+        for name, tr in {**normal, **loops}.items():
+            print(f"{label}: {name}: {run(tr)}")

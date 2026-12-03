@@ -1,6 +1,8 @@
 # loop-breaker
 
-A circuit breaker for AI agents: it stops a run when the agent repeats itself, stops making progress, or goes over a step, time, token or cost budget, and tells you what happened.
+A circuit breaker for AI agents: hard limits on steps, wall time, tokens and cost that stop a run, plus loop detection (repeats, short cycles) that warns you by default, and a readable report of what happened.
+
+Loop detection is a heuristic. It can't know what your agent is trying to do, so by default it only warns (a log line, a callback, a section in the report). The hard limits are exact and always stop the run. Turn on `on_loop="stop"` once you trust the warnings on your own runs.
 
 ## The problem
 
@@ -20,26 +22,37 @@ turn 5: model asks for search('weather in  paris')
 turn 6: model asks for search('WEATHER IN PARIS')
 turn 7: model asks for search('weather in Paris')
 turn 8: model asks for search('Weather in Paris')
+  ! search was called 6 times with near-identical arguments in the last 6 steps, with nothing new in between
+turn 9: model asks for search('weather in Paris?')
+turn 10: model asks for search('weather in  paris')
+turn 11: model asks for search('WEATHER IN PARIS')
+turn 12: model asks for search('weather in Paris')
+turn 13: model asks for search('Weather in Paris')
 
-loop-breaker stopped [toy-agent]: search was called 6 times with near-identical arguments in the last 6 steps and got the same result each time, with nothing new in between
-  usage    7 steps run | 0.0s | 11,800 tokens | $0.0388
-  limits   max_steps=25, max_tokens=60000, loop_threshold=6, loop_window=20, similarity=0.85, max_exact_repeats=10
+loop-breaker stopped [toy-agent]: hit max_steps=12; step 13 (search {"query": "Weather in Paris"}) was not run
+  usage    12 steps run | 0.0s | 23,075 tokens | $0.0747
+  limits   max_steps=12, max_tokens=60000, on_loop=warn, loop_threshold=6, similarity=0.85, max_exact_repeats=10, cycle_repeats=3
   blocked  search {"query": "Weather in Paris"}
   last steps
-    #1   search {"query": "weather in Paris"}   -> no results
-    #2   search {"query": "Paris weather forecast"}   -> no results
     #3   search {"query": "Weather in Paris"}   -> no results
     #4   search {"query": "weather in Paris?"}   -> no results
     #5   search {"query": "weather in paris"}   -> no results
     #6   search {"query": "WEATHER IN PARIS"}   -> no results
     #7   search {"query": "weather in Paris"}   -> no results
+    #8   search {"query": "Weather in Paris"}   -> no results
+    #9   search {"query": "weather in Paris?"}   -> no results
+    #10  search {"query": "weather in paris"}   -> no results
+    #11  search {"query": "WEATHER IN PARIS"}   -> no results
+    #12  search {"query": "weather in Paris"}   -> no results
+  loop warnings (1)
+    loop-breaker warning [toy-agent] at step 8: search was called 6 times with near-identical arguments in the last 6 steps, with nothing new in between
   most repeated calls
-    7x  search {"query": "weather in Paris"}
+    12x  search {"query": "weather in Paris"}
 ```
 
 <!-- demo.gif: record with vhs demo.tape -->
 
-The toy agent in `loop-breaker demo` is scripted (no API key, no network). The 8th call never ran: it was the 6th near-identical search in a row that came back empty with nothing new in between.
+The toy agent in `loop-breaker demo` is scripted (no API key, no network). At turn 8 it has made the 6th near-identical search in a row with nothing new coming back, so it gets a warning. It keeps going, as a real agent would, until `max_steps=12` stops it.
 
 ## Quickstart
 
@@ -55,7 +68,7 @@ In your own agent loop, call `breaker.step()` before each tool call, `breaker.re
 ```python
 from loop_breaker import Breaker, BreakerTripped
 
-breaker = Breaker(max_steps=50, max_seconds=300, max_tokens=200_000)
+breaker = Breaker(max_steps=20, max_seconds=300, max_tokens=200_000)
 
 @breaker.guard                      # every call goes through breaker.step()
 def search(query: str) -> str:
@@ -71,27 +84,46 @@ except BreakerTripped as stop:
 ```
 
 ```text
-loop-breaker stopped [agent]: search was called 6 times with the same arguments in the last 6 steps and got the same result each time, with nothing new in between
-  usage    5 steps run | 0.0s | 7,440 tokens | cost unknown
-  limits   max_steps=50, max_seconds=300, max_tokens=200000, loop_threshold=6, loop_window=20, similarity=0.85, max_exact_repeats=10
+loop-breaker warning [agent] at step 6: search was called 6 times with the same arguments in the last 6 steps, with nothing new in between
+loop-breaker stopped [agent]: hit max_steps=20; step 21 (search {"query": "latest Python release"}) was not run
+  usage    20 steps run | 0.0s | 26,040 tokens | cost unknown
+  limits   max_steps=20, max_seconds=300, max_tokens=200000, on_loop=warn, loop_threshold=6, similarity=0.85, max_exact_repeats=10, cycle_repeats=3
   blocked  search {"query": "latest Python release"}
   last steps
-    #1   search {"query": "latest Python release"}   -> no results
-    #2   search {"query": "latest Python release"}   -> no results
-    #3   search {"query": "latest Python release"}   -> no results
-    #4   search {"query": "latest Python release"}   -> no results
-    #5   search {"query": "latest Python release"}   -> no results
+    #11  search {"query": "latest Python release"}   -> no results
+    #12  search {"query": "latest Python release"}   -> no results
+    #13  search {"query": "latest Python release"}   -> no results
+    #14  search {"query": "latest Python release"}   -> no results
+    #15  search {"query": "latest Python release"}   -> no results
+    #16  search {"query": "latest Python release"}   -> no results
+    #17  search {"query": "latest Python release"}   -> no results
+    #18  search {"query": "latest Python release"}   -> no results
+    #19  search {"query": "latest Python release"}   -> no results
+    #20  search {"query": "latest Python release"}   -> no results
+  loop warnings (1)
+    loop-breaker warning [agent] at step 6: search was called 6 times with the same arguments in the last 6 steps, with nothing new in between
   most repeated calls
-    6x  search {"query": "latest Python release"}
+    21x  search {"query": "latest Python release"}
 ```
 
-`BreakerTripped` has two subclasses: `LoopDetected` (`reason` is `"repeat"` or `"no_progress"`) and `BudgetExceeded` (`"steps"`, `"time"`, `"tokens"` or `"cost"`).
+The first line is the warning, logged on the `loop_breaker` logger (Python prints it to stderr when you haven't set up logging). The rest is the report when `max_steps` stopped the run. "21x" counts the blocked call too.
 
-A Breaker tracks one run. `with breaker:` starts a new run (it resets a breaker that has been used), and so does `breaker.new_run()`. When you call the Breaker yourself, use one per run (`breaker.fresh()` gives you an untouched copy with the same limits). The framework adapters do this for you: the breaker you give them is a template, and every run gets its own copy, so runs one after another or at the same time never share counts, a clock or a trip. `adapter.last_breaker` is the copy the latest run used; `per_run=False` shares one breaker (one budget) across runs instead.
+**Always set a hard limit.** In warn mode nothing else ends a stuck run, and some frameworks' own limits are high: LangGraph's default `recursion_limit` is now 10,007.
+
+To act on warnings, pass `on_warning=` (called once per stuck loop with a `LoopWarning` that has `kind`, `message` and `step`; raise from it to stop the run with your own exception), or read `breaker.warnings`. To stop instead of warn, use `Breaker(..., on_loop="stop")`; the same script then ends at the 6th call:
+
+```text
+loop-breaker stopped [agent]: search was called 6 times with the same arguments in the last 6 steps, with nothing new in between
+  usage    5 steps run | 0.0s | 7,440 tokens | cost unknown
+```
+
+`BreakerTripped` has two subclasses: `BudgetExceeded` (`reason` is `"steps"`, `"time"`, `"tokens"` or `"cost"`) and `LoopDetected`, raised only with `on_loop="stop"` (`"repeat"`, `"cycle"` or `"no_progress"`).
+
+A Breaker tracks one run. `with breaker:` starts a new run (it resets a breaker that has been used), and so does `breaker.new_run()`. When you call the Breaker yourself, use one per run (`breaker.fresh()` gives you an untouched copy with the same settings). The framework adapters do this for you: the breaker you give them is a template, and every run gets its own copy, so runs one after another or at the same time never share counts, a clock, warnings or a trip. `adapter.last_breaker` is the copy the latest run used (its `.warnings` are that run's warnings; `on_warning` is copied too); `per_run=False` shares one breaker (one budget) across runs instead.
 
 ## Framework adapters
 
-Each adapter is a small file on top of the framework's own public hook API, and is tested in CI against the real package with a stub model (no API calls). Install the extra you need.
+Each adapter is a small file on top of the framework's own public hook API, and is tested in CI against the real package with a stub model (no API calls), in both warn and stop mode. Install the extra you need.
 
 **LangGraph** (`pip install "loop-breaker[langgraph]"`): a LangChain callback handler, so it works for any graph or runnable, sync or async, including `stream` and `batch`. Each top-level run (every input of a `batch`) gets its own copy of the breaker.
 
@@ -100,7 +132,7 @@ from loop_breaker import Breaker
 from loop_breaker.langgraph import LoopBreakerCallback
 
 breaker = Breaker(max_steps=40, max_tokens=200_000)
-graph.invoke(inputs, config={"callbacks": [LoopBreakerCallback(breaker)]})   # raises LoopDetected / BudgetExceeded
+graph.invoke(inputs, config={"callbacks": [LoopBreakerCallback(breaker)]})   # raises BudgetExceeded (or LoopDetected in stop mode)
 ```
 
 **OpenAI Agents SDK** (`pip install "loop-breaker[openai-agents]"`): run hooks. The SDK wraps errors raised in hooks in its own `UserError`, so use `find_trip` to get ours back. Each run gets its own copy of the breaker, recognised by the run's usage object, so one hooks object can be shared by concurrent runs.
@@ -127,11 +159,11 @@ from pydantic_ai import Agent
 from loop_breaker import Breaker
 from loop_breaker.pydantic_ai import LoopBreakerCapability
 
-cap = LoopBreakerCapability(Breaker(max_seconds=120))
+cap = LoopBreakerCapability(Breaker(max_steps=40, max_seconds=120))
 agent = Agent(model, capabilities=[cap])
 ```
 
-**CrewAI** (`pip install "loop-breaker[crewai]"`): execution hooks, registered while the `with` block is open. CrewAI swallows hook errors other than its own `HookAborted`, so the adapter blocks the looping tool call and then aborts the run at the next model call. Each crew run gets its own copy of the breaker, keyed by the Crew object the hooks see; `kickoff_for_each` copies the crew per input, so each input is its own run. Kicking off the same Crew object twice inside one `with` block shares a breaker.
+**CrewAI** (`pip install "loop-breaker[crewai]"`): execution hooks, registered while the `with` block is open. CrewAI swallows hook errors other than its own `HookAborted`, so the adapter blocks the tool call and then aborts the run at the next model call. Each crew run gets its own copy of the breaker, keyed by the Crew object the hooks see; `kickoff_for_each` copies the crew per input, so each input is its own run. Kicking off the same Crew object twice inside one `with` block shares a breaker.
 
 ```python
 from loop_breaker import Breaker, find_trip
@@ -157,41 +189,42 @@ Use the built-in limits; they're good. loop-breaker is for what they don't cover
 
 | Framework | Built in (checked in the installed source) | loop-breaker adds |
 |---|---|---|
-| LangGraph 1.2 | `recursion_limit` (default is now 10,007 supersteps); LangChain's `create_agent` has model- and tool-call-limit middleware | repeat and no-progress detection, token/cost/time budgets, the report |
-| OpenAI Agents SDK 0.26 | `max_turns` (default 10) | repeat and no-progress detection, token/cost/time budgets, the report |
-| Pydantic AI 2.77 | `UsageLimits`: requests (default 50), tool calls, tokens, cost | repeat and no-progress detection, wall-clock limit, the report |
-| CrewAI 1.15 | `max_iter` (default 25), `max_execution_time`, `max_rpm`; after 5 identical calls in a row with the same result it stops the agent's tool calls and lets it answer with what it has | repeats across a window (not only back-to-back) and with near-identical args, token and cost budgets, stopping the whole run, the report |
+| LangGraph 1.2 | `recursion_limit` (default is now 10,007 supersteps); LangChain's `create_agent` has model- and tool-call-limit middleware | repeat and cycle detection (warn or stop), token/cost/time budgets, the report |
+| OpenAI Agents SDK 0.26 | `max_turns` (default 10) | repeat and cycle detection (warn or stop), token/cost/time budgets, the report |
+| Pydantic AI 2.77 | `UsageLimits`: requests (default 50), tool calls, tokens, cost | repeat and cycle detection (warn or stop), wall-clock limit, the report |
+| CrewAI 1.15 | `max_iter` (default 25), `max_execution_time`, `max_rpm`; after 5 identical calls in a row with the same result it stops the agent's tool calls and lets it answer with what it has | repeats that aren't back to back or whose args are only near-identical, cycles, token and cost budgets, stopping the whole run, the report |
 
 The other differences: one exception type and one report across frameworks, near-identical matching (case, spacing, key order, punctuation), and a breaker that stays tripped, so a framework that catches the first exception is stopped at its next model or tool call.
 
-[loopbuster](https://github.com/liuchunwei732-cmyk/loopbuster) is a similar project with more detection strategies (cycles, output stagnation, adaptive thresholds), a Redis backend and a dashboard. loop-breaker is smaller: it raises through each framework's own hook API instead of returning a decision you check, and its adapters are tested against the current releases.
+[loopbuster](https://github.com/liuchunwei732-cmyk/loopbuster) is a similar project with more detection strategies (output stagnation, adaptive thresholds), a Redis backend and a dashboard. loop-breaker is smaller: it raises through each framework's own hook API instead of returning a decision you check, and its adapters are tested against the current releases.
 
 ## Replay a recorded run
 
-Want to know where your limits would have stopped a past run? Replay it. Exit code 2 means it would have tripped, 0 means it wouldn't, 1 means the file couldn't be read (not JSONL, bad numbers, nothing to replay). `--example` replays a bundled Claude Code run stuck between an edit that no longer applies and a test that keeps failing the same way.
+Want to know where loop-breaker would have warned or stopped in a past run? Replay it. Exit codes: 0 nothing found, 2 it would have stopped (a hard limit, or a loop with `--on-loop stop`), 3 loop warnings only, 1 the file couldn't be read (not JSONL, bad numbers, nothing to replay). `--example` replays a bundled Claude Code run stuck between an edit that no longer applies and a test that keeps failing the same way.
 
 ```text
-$ loop-breaker replay --example --max-seconds 600
+$ loop-breaker replay --example
 replayed claude trace: 18 tool calls in file
-would have stopped before tool call 15 of 18
-loop-breaker stopped [example]: Edit was called 6 times with the same arguments in the last 11 steps and got the same result each time, with nothing new in between
-  usage    14 steps run | 203.0s | 49,760 tokens | cost unknown
-  limits   max_seconds=600, loop_threshold=6, loop_window=20, similarity=0.85, max_exact_repeats=10
-  blocked  Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...
+would have warned 1 time; with --on-loop stop it would have stopped before tool call 9 of 18
+loop-breaker [example]: no limit hit
+  usage    18 steps run | 252.0s | 64,260 tokens | $0.6187
+  limits   on_loop=warn, loop_threshold=6, similarity=0.85, max_exact_repeats=10, cycle_repeats=3
   last steps
-    #5   Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...   -> <tool_use_error>String to replace not...
-    #6   Bash {"command": "npm test -- cart", "description": "Run cart tests"}   -> FAIL tests/cart.test.js ● cart total ...
-    #7   Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...   -> <tool_use_error>String to replace not...
-    #8   Bash {"command": "npm test -- cart", "description": "Run cart tests"}   -> FAIL tests/cart.test.js ● cart total ...
     #9   Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...   -> <tool_use_error>String to replace not...
     #10  Bash {"command": "npm test -- cart", "description": "Run cart tests"}   -> FAIL tests/cart.test.js ● cart total ...
     #11  Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...   -> <tool_use_error>String to replace not...
     #12  Bash {"command": "npm test -- cart", "description": "Run cart tests"}   -> FAIL tests/cart.test.js ● cart total ...
     #13  Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...   -> <tool_use_error>String to replace not...
     #14  Bash {"command": "npm test -- cart", "description": "Run cart tests"}   -> FAIL tests/cart.test.js ● cart total ...
+    #15  Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...   -> <tool_use_error>String to replace not...
+    #16  Bash {"command": "npm test -- cart", "description": "Run cart tests"}   -> FAIL tests/cart.test.js ● cart total ...
+    #17  Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...   -> <tool_use_error>String to replace not...
+    #18  Bash {"command": "npm test -- cart", "description": "Run cart tests"}   -> FAIL tests/cart.test.js ● cart total ...
+  loop warnings (1)
+    loop-breaker warning [example] at step 9: the same 2 calls (Bash -> Edit) went round 3 times with the same results
   most repeated calls
-    7x  Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...
-    6x  Bash {"command": "npm test -- cart", "description": "Run cart tests"}
+    8x  Edit {"file_path": "/work/shop-api/src/cart.js", "new_string": "return a...
+    8x  Bash {"command": "npm test -- cart", "description": "Run cart tests"}
 ```
 
 Formats (auto-detected, or `--format`):
@@ -199,35 +232,51 @@ Formats (auto-detected, or `--format`):
 - Claude Code / Claude Agent SDK `stream-json` output: `claude -p "..." --output-format stream-json --verbose > run.jsonl`. Message shapes are from the [Agent SDK reference](https://code.claude.com/docs/en/agent-sdk/typescript); usage is counted once per message id, as the [cost-tracking guide](https://code.claude.com/docs/en/agent-sdk/cost-tracking) says.
 - A generic JSONL trace you can write from anything: `{"tool": "search", "args": {...}, "result": "...", "input_tokens": 120, "output_tokens": 30, "cost": 0.001, "t": 12.5}`. Only `tool` is required; a line with no `tool` but with tokens or cost is a model call.
 
-All the limits below are available as flags (`loop-breaker replay --help`), plus `--json`.
+Every setting below is a flag (`loop-breaker replay --help`), plus `--json`.
 
 ## How it works
 
-- `step(tool, args)` normalises the arguments (sorted keys, JSON strings parsed, floats rounded, `ignore_arg_keys` dropped) and hashes them.
-- It compares the call with the last `loop_window` calls to the same tool. Two calls match if their hashes are equal, or if all of these hold:
-  - every number is the same, including digit runs inside strings, so `?page=2` and `?page=3`, `"page": "2"` and `"page": "3"`, or `id-123` and `id-124` never match (`1` and `1.0` are different calls too);
-  - the character-trigram similarity of the arguments is at least `similarity`, with prose compared case- and punctuation-blind (single tokens such as paths keep their case, so `src/Config.py` and `src/config.py` differ);
+`step(tool, args)` normalises the arguments (sorted keys, JSON strings parsed, floats rounded, `ignore_arg_keys` dropped) and hashes them. `record_result()` remembers the answer with timestamps, durations (`0.43s`, `12 ms`) and ids (UUIDs, `req_...`, `<...@mail>`, long hex) masked, so `1 failed in 0.43s` and `1 failed in 0.47s` are the same answer. Plain numbers are kept: a progress count going 5, 18, 33 is news.
+
+"Something new" means a call not seen before in this run, or an answer not seen before. Each rule counts from the last time something new happened, over the whole run (the last 2,000 calls), not a short window:
+
+- **Repeat** (`loop_threshold`, 6): the 6th call to one tool with near-identical arguments and nothing new in between. Two calls match if their hashes are equal, or if all of these hold:
+  - every number is the same, including digit runs inside strings, so `?page=2` and `?page=3`, `"page": "2"` and `"page": "3"`, or `id-123` and `id-124` never match;
+  - the character-trigram similarity of the arguments is at least `similarity` (0.85), with prose compared case- and punctuation-blind (single tokens such as paths keep their case, so `src/Config.py` and `src/config.py` differ);
   - no word was swapped for a different one: `figures`/`figure` or `corporation`/`corp` match, `country = 'FR'`/`'DE'` don't.
-- A matching call only counts if nothing new happened since it: no other step made a call or got a result not seen before in this run, and no wait tool (`sleep`, `wait`, `delay`, `pause`...; see `wait_tools`) ran. So a retry with backoff, a test re-run after a different fix, or clicking "Next" while each page's content is new, don't add up. The counted calls must also have got the same result, if results were recorded (a poll answering `queued`, `running`, `done` is not a loop). When `loop_threshold` counted calls are reached, the call is blocked with `LoopDetected`. Without results (no `record_result`, or several calls fired in one model message), only the arguments and new calls count.
-- Separately, the `max_exact_repeats`th call (default 10) with exactly the same tool and arguments within the window is always blocked, whatever came back and whatever happened in between. That catches a duplicate side effect whose replies differ every time (an email sent again and again, each with a new message id; a declined charge whose error carries a fresh request id).
-- With `no_progress_steps=N`, it also stops after N steps in a row whose result had been seen before (or, if you don't record results, whose call had been seen before).
-- `record_usage()` adds tokens and cost (yours, or from `price_per_mtok`) and checks those budgets. Wall time is checked on every event.
-- Once tripped, every later `step`, `check` and `record_usage` raises the same exception, until a new run starts.
-- No dependencies, no network calls, no telemetry. Thread-safe.
 
-### Why the default is 6
+  A wait in between makes it a poll, not a repeat: a call to a wait tool (`sleep`, `wait`, `delay`, `pause`... see `wait_tools`), or a call that sleeps itself (`sleep 30 && gh run view` in a `command` argument). A poll whose answer changes (`queued`, `running`, `done`) is not a loop either.
+- **Exact repeat** (`max_exact_repeats`, 10): the 10th call with exactly the same tool and arguments since anything new, even with waits in between. A new answer from that call resets the count, with one exception: if the call came straight back to itself and only numbers or ids changed (`issue #812`, then `issue #813`), that's how a duplicate side effect looks, so it still counts.
+- **Cycle** (`cycle_repeats`, 3): the same 2, 3 or 4 calls going round 3 times with the same (masked) answers, such as Read, Edit that fails, a test that fails the same way. Timestamps in the arguments are masked too, so a timestamped note in the cycle doesn't hide it.
+- **No progress** (`no_progress_steps`, off): N calls in a row with nothing new. Off by default because a batch of different writes that each answer "ok" has nothing new either.
 
-`tests/realistic_traces.py` has two sets of hand-written traces. The builder wrote 14 normal traces (polling, paging by URL, string page numbers and cursors, SQL per country, sibling and case-different files, refining a search, a flaky request, edit-and-test cycles) and 6 loops. An independent reviewer, who was checking the detection rules, wrote 10 more normal traces (backoff retries, a poll with a wait tool, a poll answering "processing" four times, different fixes against the same failing test, clicking "Next" through pages, fan-out batches) and 5 more loops (re-reading a file between identical greps, a search padded with filler words, a declined charge retried 20 times, the same email sent 20 times, an edit flip-flop). With every other setting at its default (`python tests/realistic_traces.py`):
+With `on_loop="warn"` (the default), the first rule to fire gives one warning; nothing more is reported until something new happens. The first warning is exactly where `on_loop="stop"` would have stopped. The hard limits stop the run in both modes. `record_usage()` adds tokens and cost (yours, or from `price_per_mtok`) and checks those budgets; wall time is checked on every event. Once tripped, every later `step`, `check` and `record_usage` raises the same exception until a new run starts. The work per call stays flat however long a stuck run goes on. No dependencies, no network calls, no telemetry. Thread-safe.
 
-| loop_threshold | false positives: builder's 14 | reviewer's 10 | all 24 | loops caught (of 11) | avg calls run before a caught loop is stopped |
+### How well it does, and why the default is 6
+
+`tests/realistic_traces.py` has four sets of hand-written traces. The builder wrote 14 normal traces (polling, paging by URL, string page numbers and cursors, SQL per country, sibling and case-different files, refining a search, a flaky request, edit-and-test cycles) and 6 loops. Two independent reviewers, who were checking the detection rules, wrote 20 more normal traces (backoff retries, polls with and without a wait tool, test-fix-test runs, clicking "Next" through pages, an SWE-agent reproduce loop, computer-use screenshots, a shell poll with `sleep 30 &&`, a queue reader, a research run) and 10 more loops (a declined charge with a fresh request id each time, the same email sent again and again, edit flip-flops, Read/Edit/pytest cycles whose test output carries a new duration, searches rephrased with a request id in each answer). After the redesign the builder added 4 normal traces (15 file writes that each answer "ok", 15 welcome emails, 15 issue labels with no answer recorded, a job polled 30 times with a wait tool) and 2 duplicate side effects whose answer carries a number that goes up. With every setting at its default (`python tests/realistic_traces.py`):
+
+| trace set | normal traces | flagged (false positives) | loops | caught | calls before a loop is flagged (avg) |
 |---|---|---|---|---|---|
-| 4 | 1 | 1 | 2 | 10 | 5.5 |
-| 5 | 0 | 1 | 1 | 10 | 6.6 |
-| 6 (default) | 0 | 0 | 0 | 10 | 7.7 |
-| 7 | 0 | 0 | 0 | 9 | 9.1 |
-| 8 | 0 | 0 | 0 | 8 | 9.5 |
+| builder | 14 | 0 | 6 | 6 | 5.0 |
+| review 2 | 10 | 0 | 5 | 4 | 6.5 |
+| review 3 | 10 | 1 | 5 | 5 | 6.2 |
+| builder, round 3 | 4 | 0 | 2 | 2 | 9.0 |
+| **all** | 38 | 1 | 18 | 17 | 6.2 |
 
-6 is the lowest value with no false positive on either set. The one trace that separates 5 from 6 is the reviewer's export poll that answers "processing" four times and then "ready". The loop that is never caught is the filler-word search ("setup guide", "how to setup", "setup tutorial"...): string matching can't see that those mean the same thing. The cost of 6 is that a caught loop runs a few more calls before it's stopped (the declined charge and the duplicate email run 9 times before the exact-repeat cap stops them). These are hand-written traces, not a benchmark of real agents.
+"Flagged" means a warning at the defaults, which is the same as a stop with `on_loop="stop"`. The false positive is N17: 14 polls of a job straight after each other, with no wait, where only the elapsed seconds change. That is exactly what a duplicate side effect with a new id looks like, so the exact-repeat cap flags the 10th poll; a wait between polls clears it (see Limits). The missed loop is a search padded with filler words ("setup guide", "how to setup", "setup tutorial"...): string matching can't see that those mean the same thing, and only `no_progress_steps=10` (off by default) catches it, at the 12th call.
+
+Other values of `loop_threshold`, everything else at its default:
+
+| loop_threshold | false positives (of 38 normal) | loops caught (of 18) | calls before a loop is flagged (avg) |
+|---|---|---|---|
+| 4 | 3 | 17 | 5.1 |
+| 5 | 2 | 17 | 5.6 |
+| 6 (default) | 1 | 17 | 6.2 |
+| 7 | 1 | 16 | 6.7 |
+| 8 | 1 | 16 | 7.1 |
+
+6 is the lowest value that adds no false positive: 5 also flags a poll that answers "processing" four times and then "ready". 7 misses six identical calls fired in one model message (no answers yet, so only the repeat rule can see them). These are hand-written traces, not a benchmark of real agents.
 
 ## Settings
 
@@ -237,27 +286,33 @@ All the limits below are available as flags (`loop-breaker replay --help`), plus
 | `max_seconds` | off | wall time from the first event (or `with breaker:`) |
 | `max_tokens` | off | input + output tokens |
 | `max_cost_usd` | off | spend; needs costs from `record_usage(cost=)`, the adapter, or `price_per_mtok` |
-| `loop_window` | 20 | recent calls compared |
-| `loop_threshold` | 6 | near-identical calls with nothing new in between that count as a loop (`None` = off) |
-| `max_exact_repeats` | 10 | exactly identical calls allowed in the window, whatever the results (`None` = off) |
+| `on_loop` | `"warn"` | `"warn"`: log, call `on_warning`, keep going. `"stop"`: raise `LoopDetected` |
+| `on_warning` | none | called with a `LoopWarning` once per stuck loop |
+| `loop_threshold` | 6 | near-identical calls with nothing new in between (`None` = off) |
 | `similarity` | 0.85 | 0-1; `1.0` = exact matches only |
-| `no_progress_steps` | off | stop after N steps with nothing new |
-| `exclude_tools` | none | tools never treated as loops (long polls) |
-| `wait_tools` | `sleep`, `wait`, `wait_for`, `wait_seconds`, `delay`, `pause`, `time_sleep`, `asyncio_sleep` | tools that only pass time: a wait between two identical calls makes them a poll |
-| `ignore_arg_keys` | none | argument keys to ignore when comparing (request ids, timestamps) |
+| `max_exact_repeats` | 10 | identical calls since anything new, waits or not (`None` = off) |
+| `cycle_repeats` | 3 | rounds of a 2-4 call cycle with the same answers (`None` = off) |
+| `no_progress_steps` | off | N calls in a row with nothing new |
+| `loop_window` | whole run | only look back this many calls (the whole run is capped at the last 2,000); must be at least `loop_threshold`, `max_exact_repeats` and `cycle_repeats` |
+| `exclude_tools` | none | tools never treated as loops; they still count towards `max_steps` |
+| `wait_tools` | `sleep`, `wait`, `wait_for`, `wait_seconds`, `delay`, `pause`, `time_sleep`, `asyncio_sleep` | tools that only pass time, matched in any case. Passing a list replaces the default one |
+| `ignore_arg_keys` | none | argument keys to ignore when comparing, at any depth (request ids, timestamps) |
 | `price_per_mtok` | none | `(input_usd, output_usd)` per million tokens |
 
 ## Limits
 
+- Loop detection is a heuristic, which is why it warns by default. The numbers above come from hand-written traces; check the warnings on your own runs (replay helps) before you switch to `on_loop="stop"`.
+- In warn mode only the hard limits end a run. Without `max_steps`, `max_seconds` or a budget, a stuck agent runs until the framework's own limit, which can be very high (LangGraph: 10,007 supersteps).
 - It checks at events: before a tool call, before and after a model call. It can't interrupt a single call that hangs. A stalled stream like the ones in [claude-code#26224](https://github.com/anthropics/claude-code/issues/26224) and [claude-code#46987](https://github.com/anthropics/claude-code/issues/46987) needs a client-side timeout, not this.
 - Token and cost budgets are checked after the model call that crossed them, so a run can go over by one call's worth.
-- Polling without a wait tool: a poll that got the same answer 5 times in a row looks exactly like a loop and the 6th is stopped. With a wait tool between polls (or a tool listed in `wait_tools`), polls with the same answer are allowed up to `max_exact_repeats` (10) in the window. For longer jobs, put the status tool in `exclude_tools` (then only `max_steps` and the budgets apply to it) or return something that changes, such as elapsed time.
-- What counts as "something new" is generous: any call or result not seen before in the run. An agent that loops while also calling a tool with fresh arguments each time (a timestamped log line, say) only gets stopped by the exact-repeat cap or the budgets. Results that change every time (an id in the output) also hide a near-identical loop; exact repeats are still capped at `max_exact_repeats`.
-- The similarity measure is cheap string matching, not semantics. "weather in Paris" and "what's the forecast for Paris" don't match. Code edits that differ only in whitespace or case inside a sentence do match.
+- Polls. A poll whose answer doesn't change at all is flagged at the 10th poll even with a wait between polls (9 go through), so a long job polled every 30 seconds gets a warning after about 5 minutes. A poll straight after itself, with no wait, whose answer changes only in a number (a progress count, elapsed time) is also flagged at the 10th call, because that's how a duplicate side effect with a new id looks. Without any wait and with the same answer, the 6th poll is flagged. Fixes: wait between polls (a wait tool, or a sleep in the command), raise `max_exact_repeats`, or put the status tool in `exclude_tools` (then only the hard limits apply to it).
+- What counts as "something new" is generous: any call or answer not seen before in the run, after masking timestamps, durations and ids. An answer that carries some other changing value (a counter, a random token) is new every time and hides a near-identical repeat; only a cycle with the same answers, the exact-repeat cap or the hard limits catch that. A duplicate side effect that alternates with another call, each answering with a new number, is not caught by loop detection at all.
+- The similarity measure is cheap string matching, not semantics. "weather in Paris" and "what's the forecast for Paris" don't match, and a search padded with filler words is only caught with `no_progress_steps`. Code edits that differ only in whitespace or case inside a sentence do match.
+- Shell sleeps are recognised in arguments named `command`, `cmd`, `commands`, `script`, `code` or `argv` (or when the arguments are a plain string): `sleep N`, `Start-Sleep`, `timeout /t N`, `time.sleep(`, `asyncio.sleep(`, `setTimeout(`.
 - Cost is only known if something reports it. Pydantic AI reports a best-effort cost per response; for the other adapters set `price_per_mtok` or the report says "cost unknown" and `max_cost_usd` never fires.
 - If a framework catches our exception, the breaker stays tripped and the run stops at the next model or tool call instead (LangGraph `ToolNode(handle_tool_errors=True)`, CrewAI's blocked tool call). LangGraph and Pydantic AI hand you our exception as is; the OpenAI Agents SDK and CrewAI wrap it in their own, so use `find_trip(exc)`, or `adapter.last_breaker.tripped` afterwards. `find_trip` also follows `__context__`, so an error raised while handling a trip is traced back to it.
 - Each adapter keys runs on something the framework hands it: the root run id (LangGraph), the run's usage object (OpenAI Agents SDK), the Crew object (CrewAI), `for_run` (Pydantic AI). A LangChain tool or model invoked on its own, outside any chain, is a run of one call. CrewAI hooks are global to the process while `guard()` is open, and kicking off the same Crew object twice inside one block shares a breaker.
-- OpenAI Agents SDK: hosted tools (web search, file search, code interpreter) don't fire `on_tool_start`, and `Agent.as_tool` sub-runs don't get the parent's hooks, so the breaker doesn't see those calls (their model calls in the main run still count).
+- OpenAI Agents SDK: hosted tools (web search, file search, code interpreter) don't fire `on_tool_start`, and `Agent.as_tool` sub-runs don't get the parent's hooks, so the breaker doesn't see those calls (their model calls in the main run still count). When a stop hits one of several parallel calls in one response, the SDK cancels the rest of that batch.
 - The adapters are tested with stub models, not live APIs. Framework APIs change; the CI job against the newest allowed versions is there to catch that.
 - `crewai` and `openai-agents` currently need different major versions of `openai`, so their extras can't be installed together.
 - Replay: Claude Code's per-message `output_tokens` is a placeholder per the cost-tracking guide, so replayed token totals undercount output; `total_cost_usd` only arrives at the end of the run. Claude Code's on-disk session transcripts (`~/.claude/projects/...`) look similar but their format isn't documented; they may or may not replay correctly.

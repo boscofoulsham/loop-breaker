@@ -46,7 +46,7 @@ langgraph = ["langgraph>=1.2,<2", "langchain-core>=1.8,<2"]
 openai-agents = ["openai-agents>=0.26,<1"]
 pydantic-ai = ["pydantic-ai-slim>=2.77,<3"]
 crewai = ["crewai>=1.15,<2"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "pytest-timeout>=2.3"]
 
 [project.urls]
 Homepage = "https://github.com/boscofoulsham/loop-breaker"
@@ -67,3 +67,6 @@ exclude = ["tests/review"]  # the independent reviews' adversarial tests stay in
 testpaths = ["tests"]
 addopts = "-ra"
 pythonpath = ["tests"]
+# A looping agent in warn mode runs until a hard limit or the framework's own
+# limit (LangGraph's default recursion_limit is 10,007). No test may hang.
+timeout = 120

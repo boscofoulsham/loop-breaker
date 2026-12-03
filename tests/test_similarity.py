@@ -89,3 +89,37 @@ def test_bad_repr_and_huge_strings_are_safe():
     assert "Bad" in preview({"x": Bad()})
     big = canonical("x" * 3_000_000)
     assert len(big) < 10_000 and canonical("x" * 3_000_000 + "y") != big
+
+
+# ------------------------------------------------------ round 3: masking, sleeps
+
+
+def test_mask_volatile_hides_times_durations_and_ids_but_not_plain_numbers():
+    from loop_breaker.similarity import mask_digits, mask_volatile
+
+    a = "[2026-12-01T10:03:07Z] 1 failed, 11 passed in 0.43s (req_00a7f3b2, 3f2b1c9e-1d2a-4b5c-8d9e-0a1b2c3d4e5f)"
+    b = "[2026-12-01T10:04:51Z] 1 failed, 11 passed in 0.47s (req_00b8a1c4, 7a2b1c9e-1d2a-4b5c-8d9e-0a1b2c3d4e5f)"
+    assert mask_volatile(a) == mask_volatile(b)
+    assert "1 failed, 11 passed" in mask_volatile(a)
+    # a progress count is real progress: plain numbers stay
+    assert mask_volatile('{"completed": 5}') != mask_volatile('{"completed": 6}')
+    assert mask_volatile("sent <1eef@mail>") == mask_volatile("sent <2ffa@mail>")
+    assert mask_volatile("at 1764583387") == mask_volatile("at 1764583399")
+    # mask_digits is the extra step the exact-repeat cap uses
+    assert mask_digits("issue #812") == mask_digits("issue #813") == "issue ##"
+
+
+def test_shell_sleep_is_found_only_in_commands():
+    from loop_breaker.similarity import has_shell_sleep
+
+    assert has_shell_sleep(normalise({"command": "sleep 30 && gh run view 9921", "description": "Check CI"}))
+    assert has_shell_sleep(normalise({"command": ["bash", "-lc", "sleep 10; kubectl get pods"]}))  # Codex argv
+    assert has_shell_sleep(normalise({"code": "import time; time.sleep(5); print(status())"}))
+    assert has_shell_sleep(normalise("Start-Sleep -Seconds 5; Get-Job"))
+    assert has_shell_sleep(normalise({"cmd": "timeout /t 5 && dir"}))
+    # writing code that sleeps is not a wait
+    assert not has_shell_sleep(normalise({"path": "worker.py", "content": "time.sleep(1)\n"}))
+    assert not has_shell_sleep(normalise({"file_path": "a.js", "new_string": "setTimeout(f, 10)"}))
+    # words that merely contain "sleep"
+    assert not has_shell_sleep(normalise({"command": "grep -r sleepy src"}))
+    assert not has_shell_sleep(normalise({"command": "pytest -k test_sleep_mode"}))

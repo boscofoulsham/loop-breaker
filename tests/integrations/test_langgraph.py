@@ -71,7 +71,7 @@ def _clear():
 
 
 def test_looping_graph_is_stopped():
-    breaker = Breaker()
+    breaker = Breaker(on_loop="stop")
     app = build_graph(looping_messages())
     with pytest.raises(LoopDetected) as ei:
         app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
@@ -83,7 +83,7 @@ def test_looping_graph_is_stopped():
 
 
 def test_looping_graph_is_stopped_async():
-    breaker = Breaker(loop_threshold=3)
+    breaker = Breaker(on_loop="stop", loop_threshold=3)
     app = build_graph(looping_messages())
 
     async def run():
@@ -114,7 +114,7 @@ def test_finishing_graph_is_untouched():
 def test_still_stops_when_toolnode_swallows_errors():
     # handle_tool_errors=True turns every tool exception into a ToolMessage.
     # The breaker stays tripped, so the next model call raises.
-    breaker = Breaker(loop_threshold=3)
+    breaker = Breaker(on_loop="stop", loop_threshold=3)
     app = build_graph(looping_messages(), handle_tool_errors=True)
     with pytest.raises(LoopDetected):
         app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(breaker)]})
@@ -151,3 +151,17 @@ def test_concurrent_runs_on_one_callback_are_isolated():
     outs = asyncio.run(go())  # 8 tool calls in total, 2 per run: fine per run
     assert all(o["messages"][-1].content == "Sunny in both." for o in outs)
     assert cb._runs.active() == 0  # nothing left behind once the runs end
+
+
+def test_default_warns_once_and_the_step_limit_stops_the_loop():
+    # The default: loop detection warns, a hard limit stops the run.
+    seen = []
+    cb = LoopBreakerCallback(Breaker(max_steps=12, on_warning=seen.append))
+    app = build_graph(looping_messages())
+    with pytest.raises(BudgetExceeded) as ei:
+        app.invoke({"messages": [("user", "weather?")]}, config={"callbacks": [cb]})
+    assert ei.value.reason == "steps"
+    assert TOOL_RUNS == ["weather in Paris"] * 12
+    assert [(w.kind, w.step.index) for w in seen] == [("repeat", 6)]
+    assert cb.last_breaker.warnings == seen  # the per-run copy keeps them
+    assert ei.value.report.warnings == [str(seen[0])]

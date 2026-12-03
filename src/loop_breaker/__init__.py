@@ -11,7 +11,7 @@ Framework adapters live in ``loop_breaker.langgraph``,
 ``loop_breaker.crewai``.
 """
 
-from .core import Breaker, BreakerTripped, BudgetExceeded, LoopDetected, Step, find_trip
+from .core import Breaker, BreakerTripped, BudgetExceeded, LoopDetected, LoopWarning, Step, find_trip
 from .report import Report, StepView
 
 __version__ = "0.1.0"
@@ -21,6 +21,7 @@ __all__ = [
     "BreakerTripped",
     "BudgetExceeded",
     "LoopDetected",
+    "LoopWarning",
     "Report",
     "Step",
     "StepView",
