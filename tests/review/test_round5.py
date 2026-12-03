@@ -256,29 +256,24 @@ def test_loop_is_flagged(name, expected):
     assert stop_at(LOOPS5[name]) == expected[0]
 
 
-@pytest.mark.xfail(strict=True, reason="review5 M1: a loop whose arguments carry a fresh id each round (new draft, sandbox, idempotency key) is never caught since the cycle rule stopped masking ids")
 @pytest.mark.parametrize("name", FRESH_ID_LOOPS, ids=lambda n: n.split()[0])
 def test_m1_loop_with_a_fresh_id_in_its_args_is_caught(name):
     assert stop_at(LOOPS5[name]) is not None
 
 
 @pytest.mark.parametrize("name", FRESH_ID_LOOPS, ids=lambda n: n.split()[0])
-def test_m1_loop_with_a_fresh_id_in_its_args_where_it_is_today(name):
-    # round 4 (ccd83bc) caught all three at call 6 (cycle). Now nothing fires,
-    # even over 300 calls: the call carrying the new id is "new" every round,
-    # which also resets the exact-repeat cap on the identical call next to it.
+def test_m1_loop_with_a_fresh_id_in_its_args_is_caught_at_6_and_warned_once(name):
+    # Fixed (review5 M1, option A): the cycle rule matches rounds with ids and
+    # dates masked when one call is the same every round. Caught at 6, as in
+    # round 4, and warned once over 300 calls (not once per fresh id).
     long_run = {L17: l17_gmail_drafts, L18: l18_sandbox, L19: l19_stripe}[name](rounds=150)
-    assert warned_at(LOOPS5[name]) == []
-    assert warned_at(long_run) == []
+    assert warned_at(LOOPS5[name]) == [6]
+    assert warned_at(long_run) == [6]
 
 
-@pytest.mark.xfail(strict=True, reason="review5 Low 1: _UNIX in mask_times treats 10-digit ids starting with 1 (ISBN-10s, book ASINs) as times, so a per-item batch is a 'cycle'")
 def test_low_batch_keyed_by_10_digit_ids_is_not_a_cycle():
     assert warned_at(NORMAL5[N33]) == []
-
-
-def test_low_batch_keyed_by_10_digit_ids_where_it_is_today():
-    assert warned_at(NORMAL5[N33]) == [12]
+    assert stop_at(NORMAL5[N33]) is None
 
 
 def test_documented_daily_airflow_backfill_is_flagged():
@@ -287,24 +282,29 @@ def test_documented_daily_airflow_backfill_is_flagged():
     assert warned_at(NORMAL5[N35]) == [6]
 
 
-def test_low_long_poll_consumer_warns_once_per_idle_gap_today():
+def test_low_long_poll_consumer_re_warnings_are_capped():
     # Low 2: the first warning is the documented poll-without-a-wait case
-    # (SQS long polling waits server-side). Since review4 M2 the same call
-    # warns again after every burst of messages: 9 warnings in 146 calls.
-    assert warned_at(NORMAL5[N34]) == [14, 27, 51, 67, 82, 101, 116, 131, 144]
+    # (SQS long polling waits server-side). The same loop warns again after a
+    # burst of messages, but at most 3 times in a run (it was 9 in 146 calls),
+    # and the 3rd warning says so and points to exclude_tools.
+    b = Breaker()
+    for tool, args, result in NORMAL5[N34]:
+        b.record_result(result, b.step(tool, args))
+    assert [w.step.index for w in b.warnings] == [14, 27, 51]
+    assert "exclude_tools" in b.warnings[-1].message
+    assert warned_at(NORMAL5[N34], exclude_tools=["sqs_receive_message"]) == []
 
 
-@pytest.mark.xfail(strict=True, reason="review5 Low 3: an answer over 8,192 chars is compared by its first 4,096 chars and length only (the hash in the capped string is masked as a hex id)")
 def test_low_long_answer_that_moves_is_news():
     assert warned_at(k8s_job_poll()) == []
 
 
-def test_low_long_answer_that_moves_where_it_is_today():
+def test_low_long_answer_that_moves_matches_the_short_answer():
+    # Fixed: the long answer is compared by a hash of its whole (masked) text,
+    # so it behaves like the status block alone.
     tr = k8s_job_poll()
     assert len(tr[0][2]) > 8192
-    assert warned_at(tr) == [10]
-    # the same polls with only the status block as the answer: no warning
-    assert warned_at([(t, a, r.split("status:")[1]) for t, a, r in tr]) == []
+    assert warned_at(tr) == warned_at([(t, a, r.split("status:")[1]) for t, a, r in tr]) == []
 
 
 def test_low_unix_timestamp_in_cycle_args_is_masked():

@@ -1028,3 +1028,174 @@ def test_documented_limits_of_the_cycle_rule():
         for tool, answer in (("run_backfill", "finished"), ("check_partition", "OK")):
             b.record_result(answer, b.step(tool, {"table": "events", "date": f"2026-11-{d:02d}"}))
     assert b.tripped is None
+    # A batch that makes one identical call before each item (re-reads the
+    # same thing, then acts on an item by its id) has the same shape as a
+    # loop that makes a fresh id each round, so it is flagged at the 6th call.
+    b = Breaker(on_loop="stop")
+    with pytest.raises(LoopDetected) as ei:
+        for i in range(10):
+            b.record_result({"id": "Label_7"}, b.step("get_label", {"name": "Newsletters"}))
+            b.record_result("ok", b.step("add_label", {"message_id": f"18c{i:013x}", "label": "Label_7"}))
+    assert ei.value.reason == "cycle" and ei.value.report.blocked.index == 6
+
+
+# ------------------------------------------------ review 5: fresh ids, unix ids
+
+
+def _fresh_id_rounds(b, rounds, *, anchored=True):
+    import uuid
+
+    for i in range(rounds):
+        sid = str(uuid.UUID(int=7919 * i + 1))
+        create = {"template": "python-3.12"} if anchored else {"template": "python-3.12", "seq": sid}
+        b.record_result(f"Sandbox {sid} is ready", b.step("create_sandbox", create))
+        b.record_result("ModuleNotFoundError: No module named 'pandas'", b.step("run_code", {"sandbox_id": sid, "code": "import pandas"}))
+
+
+def test_a_loop_with_a_fresh_id_in_its_args_is_caught():
+    # review5 M1: a new sandbox (draft, session, idempotency key) each try.
+    # The create call is the same every round; the id in the next call is
+    # new every round, so with ids masked the rounds are the same.
+    b = Breaker(on_loop="stop")
+    with pytest.raises(LoopDetected) as ei:
+        _fresh_id_rounds(b, 12)
+    assert ei.value.reason == "cycle" and ei.value.report.blocked.index == 6
+    assert "only ids or dates in the arguments changed" in ei.value.report.message
+    b = Breaker()  # warn mode: one warning over 200 calls, not one per fresh id
+    _fresh_id_rounds(b, 100)
+    assert [(w.kind, w.step.index) for w in b.warnings] == [("cycle", 6)]
+
+
+def test_a_batch_where_every_call_names_its_item_is_not_a_cycle():
+    # The anchor matters: with no call the same every round, rounds that
+    # match only with ids masked are a batch (review4 M1 stays fixed).
+    b = Breaker(on_loop="stop")
+    _fresh_id_rounds(b, 12, anchored=False)
+    assert b.tripped is None
+    b = Breaker(on_loop="stop")
+    for i in range(12):
+        tid = f"6f1c2a4e-0b7d-4c1e-9a3f-{i:012x}"
+        b.record_result("assigned", b.step("assign_ticket", {"ticket_id": tid, "team": "billing"}))
+        b.record_result("tagged", b.step("add_tag", {"ticket_id": tid, "tag": "refund"}))
+    assert b.tripped is None
+
+
+def test_unix_timestamp_in_cycle_args_is_masked():
+    # review5 Low 4: README says unix timestamps in arguments are masked for
+    # the cycle rule. Under a time-like key, or after a time word in a string.
+    for args in (lambda i: {"job": "export", "at": 1764755000 + 47 * i},
+                 lambda i: {"job": "export", "createdAt": 1764755000123 + 47_000 * i},
+                 lambda i: {"note": f"retry since={1764755000 + 47 * i}"}):
+        b = Breaker(on_loop="stop")
+        with pytest.raises(LoopDetected) as ei:
+            for i in range(6):
+                b.record_result("logged", b.step("log_attempt", args(i)))
+                b.record_result("error: quota exceeded", b.step("run_export", {"job": "export"}))
+        assert ei.value.reason == "cycle" and ei.value.report.blocked.index == 6
+
+
+def test_ten_digit_ids_in_args_are_not_times():
+    # review5 Low 1: ISBN-10s / book ASINs and Date.now()-style ids start
+    # with 1 and have 10 or 13 digits, like unix times. Without a time-like
+    # key they stay ids, so a batch keyed by them is not a cycle.
+    for key, ids in (("isbn", ["1491950358", "1449373321", "1617295857", "1492040347", "1484242084", "1787121429"]),
+                     ("id", [str(1764755000123 + 1000 * i) for i in range(6)])):
+        b = Breaker(on_loop="stop")
+        for x in ids:
+            b.record_result("added", b.step("shelf_add", {"shelf": "to-read", key: x}))
+            b.record_result("ok", b.step("shelf_tag", {key: x, "tags": ["engineering"]}))
+        assert b.tripped is None, key
+
+
+# ------------------------------------------------ review 5: warn-again cap
+
+
+def test_re_warnings_for_one_loop_are_capped_at_3_per_run():
+    # review5 Low 2: a long-poll worker whose queue empties and refills warns
+    # again after every idle gap. Capped: 3 warnings for one loop, the last
+    # one says so. Another loop still gets its own warning.
+    b = Breaker()
+    for burst in range(6):
+        for _ in range(8):
+            b.record_result({"Messages": []}, b.step("receive", {"queue": "jobs"}))
+        b.record_result({"Messages": [{"Body": f"job {burst}"}]}, b.step("receive", {"queue": "jobs"}))
+    assert [w.step.index for w in b.warnings] == [6, 15, 24]
+    assert "won't be reported again in this run" in b.warnings[-1].message
+    assert "exclude_tools" in b.warnings[-1].message
+    for _ in range(6):
+        b.record_result("FAIL", b.step("Bash", {"command": "npm test"}))
+    assert [w.step.index for w in b.warnings][-1] == 6 * 9 + 6
+    b = Breaker(exclude_tools=["receive"])  # the way out Limits points to
+    for burst in range(6):
+        for _ in range(8):
+            b.record_result({"Messages": []}, b.step("receive", {"queue": "jobs"}))
+    assert b.warnings == []
+
+
+def test_stop_mode_is_unaffected_by_the_warn_again_cap():
+    b = Breaker(on_loop="stop")
+    with pytest.raises(LoopDetected) as ei:
+        for _ in range(8):
+            b.record_result({"Messages": []}, b.step("receive", {"queue": "jobs"}))
+    assert ei.value.report.blocked.index == 6
+
+
+# ------------------------------------------------ review 5: long answers
+
+
+def _job_yaml(done, pad=9000, took="3.1s"):
+    script = "x" * pad
+    return f"spec:\n  script: |\n    {script}\nstatus:\n  succeeded: {done}\n  took: {took}\n"
+
+
+def test_a_long_answer_that_changes_past_its_head_is_news():
+    # review5 Low 3: answers over 8 KB used to be compared by their first
+    # 4 KB and length (the hash of the rest was masked as a hex id).
+    b = Breaker(on_loop="stop")
+    for i in range(14):
+        b.record_result(_job_yaml(i // 2), b.step("Bash", {"command": "sleep 30 && kubectl get job x -o yaml"}))
+    assert b.tripped is None
+    b = Breaker(on_loop="stop")  # nothing moves: still a loop
+    with pytest.raises(LoopDetected):
+        for i in range(14):
+            b.record_result(_job_yaml(0), b.step("Bash", {"command": "sleep 30 && kubectl get job x -o yaml"}))
+
+
+def test_a_long_answer_whose_only_change_is_a_duration_or_id_is_not_news():
+    # The full-content hash is taken after masking, so a new duration at the
+    # end of a 14 KB test log doesn't hide a cycle.
+    b = Breaker(on_loop="stop")
+    with pytest.raises(LoopDetected) as ei:
+        for i in range(10):
+            b.record_result("def total(): ...", b.step("Read", {"file_path": "cart.py"}))
+            b.record_result("not found", b.step("Edit", {"file_path": "cart.py", "old_string": "a", "new_string": "b"}))
+            log = _job_yaml(0, took=f"{3 + i / 10:.2f}s") + f"run req_{i:08x}aa\n"
+            b.record_result(log, b.step("Bash", {"command": "pytest -v"}))
+    assert ei.value.reason == "cycle" and ei.value.report.blocked.index == 9
+
+
+def test_a_long_duplicate_side_effect_whose_number_goes_up_is_still_capped():
+    # The exact-repeat cap's "only numbers changed" check uses a digit-blind
+    # hash of the whole long answer.
+    b = Breaker(on_loop="stop", loop_threshold=None)
+    with pytest.raises(LoopDetected) as ei:
+        for i in range(12):
+            b.record_result(_job_yaml(800 + i), b.step("create_issue", {"title": "Login fails"}))
+    assert ei.value.report.blocked.index == 10
+    b = Breaker(on_loop="stop", loop_threshold=None)  # a word changes past the head: news
+    for i in range(12):
+        word = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima".split()[i]
+        b.record_result(_job_yaml(0) + word, b.step("create_issue", {"title": "Login fails"}))
+    assert b.tripped is None
+
+
+def test_very_long_answers_are_compared_by_their_first_and_last_128_kb():
+    head, tail = "a" * 200_000, "z" * 200_000
+    b = Breaker(on_loop="stop")
+    for i in range(12):  # a change at the end of a 400 KB answer is news
+        b.record_result(head + tail + str(i), b.step("Bash", {"command": "sleep 5 && cat out.log"}))
+    assert b.tripped is None
+    b = Breaker(on_loop="stop")  # one in the middle is not looked at (Limits)
+    with pytest.raises(LoopDetected):
+        for i in range(12):
+            b.record_result(head + str(i) + tail, b.step("Bash", {"command": "sleep 5 && cat out.log"}))

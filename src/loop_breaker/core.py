@@ -36,6 +36,7 @@ from .similarity import (
     mask_volatile,
     no_word_swapped,
     normalise,
+    normalise_result,
     numbers,
     preview,
     shingles,
@@ -63,6 +64,10 @@ _PAIR_CACHE_CAP = 50_000  # near-identical verdicts remembered per run
 _RECENT_IN_REPORT = 10
 _TOP_REPEATS = 3
 _COST_EPSILON = 1e-9  # so 0.1 + 0.2 "exactly at" a 0.3 limit doesn't trip
+# Warnings for one loop in one run (the first, and re-warnings after it was
+# broken and came back). A long-poll worker whose queue empties and refills
+# would otherwise warn after every idle gap for as long as it runs.
+_MAX_WARNINGS_PER_LOOP = 3
 
 # Tools that only pass time. A call to one of them between two identical
 # calls makes the second one a poll rather than a repeat, and they are never
@@ -153,6 +158,7 @@ class Step:
     _excluded: bool = field(repr=False, default=False)
     _wait: bool = field(repr=False, default=False)
     _mfp: str = field(repr=False, default="")  # tool + args with times masked (the cycle rule)
+    _vfp: str = field(repr=False, default="")  # tool + args with times, dates and ids masked (anchored cycles)
     _shingles: frozenset[str] | None = field(repr=False, default=None)
     result: Any = field(repr=False, default=_UNSET)
     _result_fp: str | None = field(repr=False, default=None)
@@ -397,6 +403,7 @@ class Breaker:
             self._history: deque[Step] = deque(maxlen=keep)
             self.warnings: list[LoopWarning] = []
             self._warned: set[Any] = set()
+            self._warn_counts: dict[Any, int] = {}  # loop signature -> warnings given for it
             self._warned_since_progress = False
             self._blocked: Step | None = None
             self._seen_calls: set[str] = set()
@@ -625,7 +632,9 @@ class Breaker:
         nums = numbers(norm)
         wds = words(loose_text)
         fp = fingerprint(tool, canon)
-        mfp = fingerprint(tool, mask_times(canon))
+        times_masked = mask_times(canon)
+        mfp = fingerprint(tool, times_masked)
+        vfp = fingerprint(tool, mask_volatile(times_masked))
         is_wait = tool.lower() in self.wait_tools or has_shell_sleep(norm)
         with self._lock:
             if self.tripped is not None:
@@ -647,6 +656,7 @@ class Breaker:
                 _excluded=tool in self.exclude_tools,
                 _wait=is_wait,
                 _mfp=mfp,
+                _vfp=vfp,
             )
 
             if tokens is not None or cost is not None:
@@ -725,7 +735,17 @@ class Breaker:
                 continue  # once per loop, until the loop is broken
             if self._warned_since_progress:
                 continue  # this stall has already been reported; wait for something new
+            given = self._warn_counts.get(signature, 0)
+            if given >= _MAX_WARNINGS_PER_LOOP:
+                continue  # it keeps coming back; said so in the last warning
             self._warned.add(signature)
+            if len(self._warn_counts) < _SEEN_CAP or signature in self._warn_counts:
+                self._warn_counts[signature] = given + 1
+            if given + 1 == _MAX_WARNINGS_PER_LOOP:
+                message += (
+                    f" (warning {_MAX_WARNINGS_PER_LOOP} for this loop: it won't be reported again in this run;"
+                    " if it is expected, put the tool in exclude_tools)"
+                )
             w = LoopWarning(kind=kind, message=message, step=current.view(), breaker=self.name)
             self.warnings.append(w)
             out.append(w)
@@ -823,15 +843,19 @@ class Breaker:
                 )
 
         # 3. Short cycles: the same 2-4 calls, with the same (masked) results,
-        #    round after round. Times in the arguments are masked too, so a
-        #    timestamped note in the cycle doesn't hide it; ids and plain
-        #    dates are not, so the same 2 calls per item of a batch (label
-        #    then archive each email) are different calls, not a cycle.
+        #    round after round. Calls match with times, dates and ids in
+        #    their arguments masked, so a timestamped note, a new draft id or
+        #    a fresh idempotency key each round doesn't hide the loop. But at
+        #    least one call of the round must be the same every round (times
+        #    masked): the create or re-read that sits next to the fresh id.
+        #    In a batch every call names its own item (label then archive
+        #    each email), so a batch is not a cycle.
         if self.cycle_repeats is not None:
-            longest = 4 * self.cycle_repeats
+            rounds = self.cycle_repeats
+            longest = 4 * rounds
             seq = list(itertools.islice(reversed(self._history), longest - 1))[::-1] + [current]
             for k in (2, 3, 4):
-                need = k * self.cycle_repeats
+                need = k * rounds
                 if len(seq) < need:
                     break
                 tail = seq[-need:]
@@ -840,7 +864,7 @@ class Breaker:
                 if len({s._mfp for s in tail[:k]}) < 2:
                     continue  # one call repeated: that's a repeat, not a cycle
                 same = all(
-                    tail[j]._mfp == tail[j - k]._mfp
+                    tail[j]._vfp == tail[j - k]._vfp
                     and (
                         tail[j]._mresult is None
                         or tail[j - k]._mresult is None
@@ -848,16 +872,25 @@ class Breaker:
                     )
                     for j in range(k, need)
                 )
-                if same and all(tail[j]._mresult is not None for j in range(need - 1)):
+                anchored = same and any(
+                    all(tail[p + r * k]._mfp == tail[p]._mfp for r in range(1, rounds)) for p in range(k)
+                )
+                if anchored and all(tail[j]._mresult is not None for j in range(need - 1)):
                     names = " -> ".join(s.tool for s in tail[:k])
                     out.append(
                         (
                             "cycle",
-                            f"the same {k} calls ({names}) went round {self.cycle_repeats} times "
-                            f"with the same results",
-                            self.cycle_repeats,
-                            self.cycle_repeats,
-                            ("cycle", _rotation(tuple(s._mfp for s in tail[-k:]))),
+                            f"the same {k} calls ({names}) went round {rounds} times "
+                            f"with the same results"
+                            + (
+                                ""
+                                if all(tail[j]._mfp == tail[j - k]._mfp for j in range(k, need))
+                                else " (only ids or dates in the arguments changed)"
+                            ),
+                            rounds,
+                            rounds,
+                            # ids masked: a fresh id each round is still the same loop
+                            ("cycle", _rotation(tuple(s._vfp for s in tail[-k:]))),
                         )
                     )
                     break
@@ -873,7 +906,7 @@ class Breaker:
         the report. Never raises.
         """
         try:
-            masked = mask_volatile(dumps(normalise(result)))
+            masked = mask_volatile(dumps(normalise_result(result)))
             rfp = fingerprint("\x00result", masked)
             dfp = fingerprint("\x00result", mask_digits(masked))
         except Exception:  # pragma: no cover - normalise is defensive already

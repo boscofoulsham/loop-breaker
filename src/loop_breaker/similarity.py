@@ -24,7 +24,7 @@ import json
 import math
 import re
 from collections import Counter
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 _WS = re.compile(r"\s+")
 _ADDR = re.compile(r" at 0x[0-9a-fA-F]+")
@@ -35,6 +35,7 @@ _MAX_DEPTH = 20
 _SHINGLE_LIMIT = 4096  # characters of the loose text used for trigram similarity
 _LONG_STRING = 8192  # longer strings are cut to a head plus a hash of the whole
 _PARSE_LIMIT = 1_000_000  # don't try to JSON-parse strings longer than this
+_MASK_LIMIT = 262_144  # a longer answer is compared by its masked first and last 128 KB
 _MAX_WORD_DIFF = 40
 
 
@@ -51,24 +52,66 @@ def _sha(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
+def _letters(text: str | bytes) -> str:
+    """A 20-letter hash of ``text`` (A-Z only, about 94 bits).
+
+    Letters only, so nothing in ``mask_volatile`` or ``mask_digits`` (hex
+    ids, digit runs, unix times) ever rewrites it: two long strings that
+    differ anywhere keep different hashes after masking.
+    """
+    data = text if isinstance(text, bytes) else text.encode("utf-8", "surrogatepass")
+    n = int.from_bytes(hashlib.sha1(data).digest(), "big")
+    out = []
+    for _ in range(20):
+        n, r = divmod(n, 26)
+        out.append(chr(65 + r))
+    return "".join(out)
+
+
+# The full-content hash of a long string, written so mask_digits can drop it
+# (see _cap_result).
+_FULL_HASH = re.compile(r"\bsha:[A-Z]{20}\b")
+
+
 def _cap(s: str) -> str:
     if len(s) <= _LONG_STRING:
         return s
-    return f"{s[:_SHINGLE_LIMIT]}...<{len(s)} chars {_sha(s)}>"
+    return f"{s[:_SHINGLE_LIMIT]}...<{len(s)} chars sha:{_letters(s)}>"
+
+
+def _cap_result(s: str) -> str:
+    """Long strings in a tool's answer: two hashes of the whole text instead
+    of a head, so a change anywhere in it is news.
+
+    ``sha`` is taken after ``mask_volatile`` (a new duration or id at the end
+    of a 14 KB test log is not news), ``nd`` after ``mask_digits`` as well,
+    for the exact-repeat cap's "only numbers changed" check. ``mask_digits``
+    drops the ``sha`` part, so only ``nd`` counts there.
+    """
+    if len(s) <= _LONG_STRING:
+        return s
+    if len(s) > _MASK_LIMIT:
+        # Masking costs about half a millisecond per KB: past 256 KB, the
+        # first and last 128 KB stand for the whole answer.
+        half = _MASK_LIMIT // 2
+        masked = mask_volatile(s[:half]) + "\n...\n" + mask_volatile(s[-half:])
+    else:
+        masked = mask_volatile(s)
+    return f"<long text sha:{_letters(masked)} nd:{_letters(mask_digits(masked))}>"
 
 
 def _key(k: Any) -> str:
     return k if isinstance(k, str) else f"{type(k).__name__}:{safe_repr(k)}"
 
 
-def _normalise(value: Any, ignore_keys: frozenset[str], depth: int) -> Any:
+def _normalise(value: Any, ignore_keys: frozenset[str], depth: int, cap: Callable[[str], str] = _cap) -> Any:
     if depth > _MAX_DEPTH:
         # Don't drop what's below: hash it, so deep differences still count.
         try:
             text = json.dumps(value, sort_keys=True, default=safe_repr)
         except (TypeError, ValueError, RecursionError):
             text = safe_repr(value)
-        return f"<deep {_sha(text)}>"
+        return f"<deep {_letters(text)}>"
     if value is None or isinstance(value, bool) or isinstance(value, int):
         return value
     if isinstance(value, float):
@@ -84,36 +127,36 @@ def _normalise(value: Any, ignore_keys: frozenset[str], depth: int) -> Any:
             and stripped[-1:] in ("}", "]")
         ):
             try:
-                return _normalise(json.loads(stripped), ignore_keys, depth + 1)
+                return _normalise(json.loads(stripped), ignore_keys, depth + 1, cap)
             except (ValueError, RecursionError):
                 pass
-        return _cap(stripped)
+        return cap(stripped)
     if isinstance(value, (bytes, bytearray)):
-        return f"<bytes {len(value)} {hashlib.sha1(bytes(value)).hexdigest()[:12]}>"
+        return f"<bytes {len(value)} {_letters(bytes(value))}>"
     if isinstance(value, dict):
         return {
-            _key(k): _normalise(v, ignore_keys, depth + 1)
+            _key(k): _normalise(v, ignore_keys, depth + 1, cap)
             for k, v in list(value.items())
             if _key(k) not in ignore_keys
         }
     if isinstance(value, (list, tuple)):
-        return [_normalise(v, ignore_keys, depth + 1) for v in value]
+        return [_normalise(v, ignore_keys, depth + 1, cap) for v in value]
     if isinstance(value, (set, frozenset)):
-        items = [_normalise(v, ignore_keys, depth + 1) for v in value]
+        items = [_normalise(v, ignore_keys, depth + 1, cap) for v in value]
         return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, default=str))
     # pydantic models, dataclasses
     dump = getattr(value, "model_dump", None)
     if callable(dump):
         try:
-            return _normalise(dump(), ignore_keys, depth + 1)
+            return _normalise(dump(), ignore_keys, depth + 1, cap)
         except Exception:
             pass
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         try:
-            return _normalise(dataclasses.asdict(value), ignore_keys, depth + 1)
+            return _normalise(dataclasses.asdict(value), ignore_keys, depth + 1, cap)
         except Exception:
             pass
-    return _cap(safe_repr(value))
+    return cap(safe_repr(value))
 
 
 def normalise(value: Any, ignore_keys: Iterable[str] = ()) -> Any:
@@ -126,6 +169,13 @@ def normalise(value: Any, ignore_keys: Iterable[str] = ()) -> Any:
     at every level.
     """
     return _normalise(value, frozenset(ignore_keys), 0)
+
+
+def normalise_result(value: Any) -> Any:
+    """``normalise`` for a tool's answer: a long string becomes two hashes of
+    its whole text (see ``_cap_result``) rather than a head plus a hash, so
+    an answer that changes past its first few KB is still a new answer."""
+    return _normalise(value, frozenset(), 0, _cap_result)
 
 
 def dumps(norm: Any) -> str:
@@ -301,8 +351,34 @@ _TIMES = [
     (_DATETIME, "<time>"),
     (_CLOCK, "<time>"),
     (_DURATION, "<duration>"),
-    (_UNIX, "<time>"),
 ]
+
+# In arguments a 10- or 13-digit number starting with 1 is only a unix time
+# when the context says so: its key ("at", "ts", "created_at", "startTime")
+# or the word just before it ("since=", "ts:", "until "). Otherwise it is
+# kept: ISBN-10s, Amazon book ASINs and Date.now()-style ids look the same.
+_TIME_WORDS = frozenset(
+    "at ts time times timestamp timestamps epoch when since until before after "
+    "date datetime start started end ended expires expiry expiration deadline "
+    "created updated modified sent received scheduled due".split()
+)
+_CONTEXT = re.compile(r"([A-Za-z][A-Za-z0-9_.\-]*)\"?\s*[=:]?\s*\"?$")
+_CAMEL = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+
+
+def _time_word(name: str) -> bool:
+    parts = [w.lower() for chunk in re.split(r"[_.\-]+", name) for w in _CAMEL.findall(chunk)]
+    return any(w in _TIME_WORDS for w in parts)
+
+
+def _mask_unix_in_context(text: str) -> str:
+    def repl(m: re.Match[str]) -> str:
+        before = _CONTEXT.search(text, max(0, m.start() - 48), m.start())
+        if before is not None and _time_word(before.group(1)):
+            return "<time>"
+        return m.group(0)
+
+    return _UNIX.sub(repl, text)
 
 _VOLATILE = [
     # ISO datetimes, optionally with fraction and zone, then plain dates
@@ -337,15 +413,20 @@ def mask_volatile(text: str) -> str:
 
 def mask_times(text: str) -> str:
     """Replace datetimes, clock times, durations and unix timestamps in
-    ``text`` with placeholders. Ids and plain dates are kept."""
+    ``text`` with placeholders. Ids and plain dates are kept, and a 10- or
+    13-digit number counts as a unix time only under a time-like key or
+    after a time word (``{"at": 1764755000}``, ``since=1764755000``)."""
     for pattern, repl in _TIMES:
         text = pattern.sub(repl, text)
-    return text
+    return _mask_unix_in_context(text)
 
 
 def mask_digits(text: str) -> str:
-    """Replace every run of digits with ``#`` (after ``mask_volatile``)."""
-    return _DIGITS.sub("#", text)
+    """Replace every run of digits with ``#`` (after ``mask_volatile``).
+
+    A long answer's full-content ``sha:`` hash is dropped too, so only its
+    digit-blind ``nd:`` hash counts (see ``normalise_result``)."""
+    return _DIGITS.sub("#", _FULL_HASH.sub("sha:", text))
 
 
 _SHELL_SLEEP = re.compile(r"(?:^|[\s;&|(])(?:sleep\s+\d|Start-Sleep\b|timeout\s+/t\s+\d)|time\.sleep\(|asyncio\.sleep\(|setTimeout\(")

@@ -91,6 +91,36 @@ def test_bad_repr_and_huge_strings_are_safe():
     assert len(big) < 10_000 and canonical("x" * 3_000_000 + "y") != big
 
 
+def test_long_strings_keep_a_hash_that_masking_leaves_alone():
+    # review5 Low 3: the hash used to be lowercase hex, which mask_volatile
+    # masks as an id, so only the head and the length were compared.
+    from loop_breaker.similarity import mask_digits, mask_times, mask_volatile, normalise_result
+
+    a, b = canonical("x" * 9000 + "a"), canonical("x" * 9000 + "b")
+    assert a != b and mask_volatile(a) != mask_volatile(b) and mask_times(a) != mask_times(b)
+    # answers: whole text compared after masking, digits blind in mask_digits
+    log = lambda took, n: "PASSED\n" * 2000 + f"{n} failed in {took}"  # noqa: E731
+    r = lambda text: mask_volatile(canonical(normalise_result(text)))  # noqa: E731
+    assert r(log("0.43s", 1)) == r(log("0.47s", 1))
+    assert r(log("0.43s", 1)) != r(log("0.43s", 2))
+    assert mask_digits(r(log("0.43s", 1))) == mask_digits(r(log("0.43s", 2)))
+    assert mask_digits(r(log("0.43s", 1) + " ok")) != mask_digits(r(log("0.43s", 1) + " no"))
+
+
+def test_mask_times_reads_a_unix_time_only_from_its_context():
+    # review5 Low 1: 10- and 13-digit numbers starting with 1 are also ISBN-10s,
+    # book ASINs and Date.now()-style ids. Only a time-like key or word makes
+    # one a time in arguments.
+    from loop_breaker.similarity import mask_times
+
+    for text in ('{"at":1764755000}', '{"created_at":"1764755000"}', '{"startTime":1764755000123}',
+                 '{"thread_ts":"1764755000"}', '{"q":"since 1764755000"}', "log --until=1764755000"):
+        assert "<time>" in mask_times(text), text
+    for text in ('{"isbn":"1491950358"}', '{"asin":"1617295857"}', '{"id":1764755000123}',
+                 '{"q":"isbn 1491950358"}', '{"phone":"1415555012"}'):
+        assert mask_times(text) == text, text
+
+
 # ------------------------------------------------------ round 3: masking, sleeps
 
 
