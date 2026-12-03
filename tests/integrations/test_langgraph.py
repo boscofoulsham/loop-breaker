@@ -165,3 +165,41 @@ def test_default_warns_once_and_the_step_limit_stops_the_loop():
     assert [(w.kind, w.step.index) for w in seen] == [("repeat", 6)]
     assert cb.last_breaker.warnings == seen  # the per-run copy keeps them
     assert ei.value.report.warnings == [str(seen[0])]
+
+
+def test_langchain_does_not_log_our_own_trips_as_callback_errors(caplog):
+    # review6 Low 3: with raise_error=True, langchain-core logs "Error in
+    # LoopBreakerCallback.on_tool_start callback: ..." and then re-raises.
+    # The adapter's logging filter drops that line for our own exceptions
+    # (sync and async), and only for those.
+    def run_sync():
+        build_graph(looping_messages()).invoke(
+            {"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(Breaker(max_steps=3))]}
+        )
+
+    def run_async():
+        asyncio.run(build_graph(looping_messages()).ainvoke(
+            {"messages": [("user", "weather?")]}, config={"callbacks": [LoopBreakerCallback(Breaker(on_loop="stop", loop_threshold=3))]}
+        ))
+
+    for run, exc in ((run_sync, BudgetExceeded), (run_async, LoopDetected)):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="langchain_core.callbacks.manager"), pytest.raises(exc):
+            run()
+        assert [r for r in caplog.records if r.name == "langchain_core.callbacks.manager"] == []
+
+    # Anything else a callback raises (here: the user's own on_warning) is
+    # still logged by LangChain.
+    class Mine(Exception):
+        pass
+
+    def on_warning(w):
+        raise Mine("stop here")
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="langchain_core.callbacks.manager"), pytest.raises(Mine):
+        build_graph(looping_messages()).invoke(
+            {"messages": [("user", "weather?")]},
+            config={"callbacks": [LoopBreakerCallback(Breaker(max_steps=20, on_warning=on_warning))]},
+        )
+    assert any("Mine(" in r.getMessage() for r in caplog.records if r.name == "langchain_core.callbacks.manager")

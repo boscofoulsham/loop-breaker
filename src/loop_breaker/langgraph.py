@@ -13,11 +13,16 @@ API this relies on (checked against langchain-core 1.8.5 / langgraph 1.2.24):
 - BaseCallbackHandler.on_tool_start(serialized, input_str, *, run_id, inputs, ...),
   on_tool_end, on_tool_error, on_chat_model_start, on_llm_start, on_llm_end
   https://reference.langchain.com/python/langchain-core/callbacks/base/BaseCallbackHandler
-- ``raise_error = True`` makes the callback manager re-raise our exception
-  instead of logging it.
+- ``raise_error = True`` makes the callback manager re-raise our exception.
+  It still logs it first, at WARNING on ``langchain_core.callbacks.manager``
+  ("Error in LoopBreakerCallback.on_tool_start callback: ..."), then
+  re-raises. This module adds a logging filter that drops that one line for
+  our own BudgetExceeded / LoopDetected (the exception itself still reaches
+  your code); anything else a callback raises is logged as before.
   https://reference.langchain.com/python/langchain-core/callbacks/base/BaseCallbackHandler/raise_error
   (the behaviour itself is only documented in the source:
-  langchain_core/callbacks/manager.py, handle_event)
+  langchain_core/callbacks/manager.py, handle_event and
+  _ahandle_event_for_handler, langchain-core 1.8.5)
 - Token counts come from AIMessage.usage_metadata (input_tokens / output_tokens),
   read from the installed source (langchain_core/messages/ai.py); older
   integrations put OpenAI-style counts in llm_output["token_usage"].
@@ -33,6 +38,7 @@ breaker stays tripped and the next model call raises it again.
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
 from uuid import UUID
@@ -48,6 +54,31 @@ from ._runs import PerRun
 from .core import Breaker, Step
 
 __all__ = ["LoopBreakerCallback"]
+
+# Class names of LoopBreakerCallback and its subclasses (the log record only
+# carries the handler's class name and the exception's repr).
+_HANDLER_NAMES: set[str] = set()
+_OUR_EXCEPTIONS = ("BudgetExceeded(", "LoopDetected(")
+
+
+class _DropOurTrips(logging.Filter):
+    """Drop LangChain's "Error in <handler>.<event> callback: <exc>" line when
+    the handler is ours and the exception is our own trip, which LangChain
+    re-raises straight after logging it (raise_error=True)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        return not (
+            record.msg == "Error in %s.%s callback: %s"
+            and isinstance(args, tuple)
+            and len(args) == 3
+            and args[0] in _HANDLER_NAMES
+            and isinstance(args[2], str)
+            and args[2].startswith(_OUR_EXCEPTIONS)
+        )
+
+
+logging.getLogger("langchain_core.callbacks.manager").addFilter(_DropOurTrips())
 
 
 def _usage_from_result(response: Any) -> tuple[int | None, int | None]:
@@ -83,11 +114,12 @@ class LoopBreakerCallback(BaseCallbackHandler):
     ``per_run=False`` to share the breaker itself (one budget) across runs.
     """
 
-    raise_error = True  # re-raise instead of logging
+    raise_error = True  # re-raise (LangChain logs it first; see _DropOurTrips)
     run_inline = True  # run in the caller's thread/loop so the raise reaches the run
 
     def __init__(self, breaker: Breaker, *, per_run: bool = True) -> None:
         super().__init__()
+        _HANDLER_NAMES.add(type(self).__name__)
         self.breaker = breaker
         self._runs = PerRun(breaker, per_run)
         self._steps: dict[UUID, tuple[Breaker, Step]] = {}
