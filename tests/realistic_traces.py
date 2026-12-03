@@ -5,7 +5,7 @@ README (run ``python tests/realistic_traces.py`` to regenerate it).
 NORMAL / LOOPS were written by the builder. REVIEW_NORMAL / REVIEW_LOOPS
 (N1-N10, L1-L5) were written by an independent reviewer who hadn't seen the
 detection rules' tuning; the default is chosen on both sets together.
-REVIEW3_* and REVIEW4_* come from later independent reviews, BUILDER3_* from
+REVIEW3_*, REVIEW4_* and REVIEW5_* come from later independent reviews, BUILDER3_* from
 the builder after the round-3 redesign.
 
 Each trace is a list of (tool, args, result) in call order. ``result`` None
@@ -611,6 +611,184 @@ BUILDER3_LOOPS: dict[str, Trace] = {
 }
 
 
+
+# --------------------------------------------------------------------------
+# Review 5 (N31-N35, L17-L22): an exact copy of tests/review/test_round5.py's
+# traces, checked by tests/test_realistic.py. The shared generator below is
+# seeded and called in the same order as the review file's.
+# --------------------------------------------------------------------------
+
+_rng5 = random.Random(55)
+
+
+def _r5_isbn10(stem9):
+    s = sum((10 - i) * int(d) for i, d in enumerate(stem9)) % 11
+    c = (11 - s) % 11
+    return stem9 + ("X" if c == 10 else str(c))
+
+
+
+# ---------------- normal ----------------
+def _r5_n31_calendar():
+    # Recruiting coordinator agent books 5 interview slots on one day for the same loop.
+    out = []
+    for h in (9, 10, 11, 14, 15):
+        start = f"2026-12-08T{h:02d}:00:00-05:00"; end = f"2026-12-08T{h:02d}:45:00-05:00"
+        out.append(("calendar_freebusy", {"calendar": "interviews@acme.io", "timeMin": start, "timeMax": end}, {"busy": []}))
+        out.append(("calendar_create_event", {"calendar": "interviews@acme.io", "summary": "Onsite: Platform Eng (panel)", "start": start, "end": end,
+                                              "attendees": ["panel-platform@acme.io"]},
+                    {"status": "confirmed", "id": "".join(_rng5.choice("abcdefghijklmnopqrstuv0123456789") for _ in range(26)), "htmlLink": "https://www.google.com/calendar/event?eid=..."}))
+    return out
+
+def _r5_n32_slack():
+    # Support triage bot: acknowledge 8 bug reports in #help with a reaction and a thread reply.
+    out = []
+    base = 1764755000
+    for i in range(8):
+        ts = f"{base + 731 * i}.{_rng5.randint(100000, 999999)}"
+        out.append(("slack_add_reaction", {"channel": "C04HELP9K2", "timestamp": ts, "name": "eyes"}, {"ok": True}))
+        out.append(("slack_reply", {"channel": "C04HELP9K2", "thread_ts": ts, "text": "Thanks, we've logged this and someone from the platform team will pick it up today."}, {"ok": True}))
+    return out
+
+def _r5_n33_books():
+    # Reading-list agent: add 9 tech books (ISBN-10 / Amazon book ASINs) to a shelf, then tag each.
+    stems = ["149195035", "144937332", "161729585", "149204034", "148424208", "178712142", "149207800", "161729223", "109810823"]
+    out = []
+    for st in stems:
+        isbn = _r5_isbn10(st)
+        out.append(("shelf_add", {"shelf": "to-read", "isbn": isbn}, "added"))
+        out.append(("shelf_tag", {"isbn": isbn, "tags": ["engineering", "q1-2027"]}, "ok"))
+    return out
+
+def _r5_n34_sqs():
+    # Queue worker: SQS long-poll (WaitTimeSeconds=20) for 120 polls; messages arrive in bursts.
+    out = []
+    q = "https://sqs.eu-west-2.amazonaws.com/123456789012/invoice-events"
+    arrivals = {3, 4, 15, 31, 32, 33, 47, 60, 74, 75, 88, 101, 112}
+    k = 0
+    for i in range(1, 121):
+        args = {"QueueUrl": q, "WaitTimeSeconds": 20, "MaxNumberOfMessages": 10}
+        if i in arrivals:
+            k += 1
+            mid = str(uuid.UUID(int=_rng5.getrandbits(128)))
+            body = {"type": "invoice.paid", "invoice": f"INV-{20410 + k}", "amount": 120 + 7 * k}
+            out.append(("sqs_receive_message", args, {"Messages": [{"MessageId": mid, "ReceiptHandle": f"AQEB{_rng5.getrandbits(64):x}", "Body": json.dumps(body)}]}))
+            out.append(("post_ledger_entry", {"invoice": body["invoice"], "amount": body["amount"]}, {"ok": True, "entry": 9000 + k}))
+            out.append(("sqs_delete_message", {"QueueUrl": q, "ReceiptHandle": "AQEB..."}, {"ok": True}))
+        else:
+            out.append(("sqs_receive_message", args, {"Messages": []}))
+    return out
+
+def _r5_n35_airflow():
+    # Backfill a daily DAG for 10 days through the Airflow REST API (logical dates are datetimes).
+    out = []
+    for d in range(1, 11):
+        ld = f"2026-11-{d:02d}T00:00:00+00:00"
+        rid = f"backfill__{ld}"
+        out.append(("airflow_trigger_dag_run", {"dag_id": "orders_daily", "dag_run_id": rid, "logical_date": ld}, {"state": "queued", "dag_run_id": rid}))
+        out.append(("airflow_get_dag_run", {"dag_id": "orders_daily", "dag_run_id": rid}, {"state": "success", "dag_run_id": rid}))
+    return out
+
+# ---------------- loops ----------------
+def _r5_l17_gmail_drafts(rounds=12):
+    # Makes a new draft each try and sends it; the To header is wrong every time.
+    out = []
+    for i in range(rounds):
+        did = "r-" + str(_rng5.randint(10**18, 10**19 - 1))
+        out.append(("gmail_create_draft", {"to": "Priya Shah <priya.shah@northwind>", "subject": "Q4 invoice", "body": "Hi Priya, invoice attached."},
+                    {"id": did, "message": {"id": "%016x" % _rng5.getrandbits(64), "threadId": "%016x" % _rng5.getrandbits(64)}}))
+        out.append(("gmail_send_draft", {"id": did}, "Error 400: Invalid To header"))
+    return out
+
+def _r5_l18_sandbox(rounds=12):
+    # Code-interpreter agent: thinks the sandbox is broken, so it makes a new one each try.
+    out = []
+    code = "import pandas as pd\ndf = pd.read_csv('sales.csv')\nprint(df.groupby('region').revenue.sum())"
+    for i in range(rounds):
+        sid = str(uuid.UUID(int=_rng5.getrandbits(128)))
+        out.append(("create_sandbox", {"template": "python-3.12"}, f"Sandbox {sid} is ready"))
+        out.append(("run_code", {"sandbox_id": sid, "code": code},
+                    "Traceback (most recent call last):\n  File \"<stdin>\", line 1, in <module>\nModuleNotFoundError: No module named 'pandas'"))
+    return out
+
+def _r5_l19_stripe(rounds=12):
+    # Retries a declined charge with a fresh idempotency key each time (as Stripe advises), then re-reads the customer.
+    out = []
+    for i in range(rounds):
+        out.append(("stripe_create_payment_intent", {"amount": 4999, "currency": "gbp", "customer": "cus_QxR4fT2pLm9", "payment_method": "pm_1QaZ8bLkd9",
+                                                     "confirm": True, "idempotency_key": str(uuid.UUID(int=_rng5.getrandbits(128)))},
+                    f"card_declined: insufficient_funds (request req_{_rng5.getrandbits(48):012x})"))
+        out.append(("stripe_retrieve_customer", {"customer": "cus_QxR4fT2pLm9"}, {"id": "cus_QxR4fT2pLm9", "email": "ops@brightline.example", "default_payment_method": "pm_1QaZ8bLkd9"}))
+    return out
+
+def _r5_big_pytest(secs, seed=None):
+    lines = [f"tests/test_mod{n:03d}.py::test_case_{m} PASSED" for n in range(80) for m in range(4)]
+    tb = "\n".join([
+        "_________________________ test_total_with_discount _________________________",
+        "    def test_total_with_discount():",
+        "        cart = Cart([Item('book', 20.0), Item('pen', 5.0)])",
+        "        cart.apply('SAVE10')",
+        ">       assert cart.total() == 22.5",
+        "E       assert 25.0 == 22.5",
+        "tests/test_cart.py:41: AssertionError",
+    ])
+    return ("============================= test session starts ==============================\n"
+            "platform linux -- Python 3.12.7, pytest-8.3.4, pluggy-1.5.0\nrootdir: /work/shop\ncollected 161 items\n\n"
+            + "\n".join(lines) + "\ntests/test_cart.py::test_total_with_discount FAILED\n\n=================================== FAILURES ===================================\n"
+            + tb + "\n=========================== short test summary info ============================\n"
+            "FAILED tests/test_cart.py::test_total_with_discount - assert 25.0 == 22.5\n"
+            f"======================== 1 failed, 160 passed in {secs:.2f}s ========================")
+
+def _r5_l20_long_pytest(rounds=12):
+    # Claude Code: Read / Edit (doesn't apply) / pytest -v, full output (~9 KB) with a new duration each run.
+    out = []
+    for i in range(rounds):
+        out.append(("Read", {"file_path": "/work/shop/src/cart.py"}, "     1\tclass Cart:\n     2\t    def total(self):\n     3\t        return sum(i.price for i in self.items)\n"))
+        out.append(("Edit", {"file_path": "/work/shop/src/cart.py", "old_string": "return sum(i.price for i in self.items) * self.discount", "new_string": "return sum(i.price for i in self.items) * (1 - self.discount)"},
+                    "<tool_use_error>String to replace not found in file.</tool_use_error>"))
+        out.append(("Bash", {"command": "pytest -v", "description": "Run the test suite"}, _r5_big_pytest(3.1 + 0.07 * ((i * 7) % 11))))
+    return out
+
+def _r5_l21_same_cycle_twice():
+    # Edit fails / npm test fails, 4 rounds; agent resets the file and makes one real change; then the exact same cycle again for 8 rounds.
+    edit = ("Edit", {"file_path": "/work/api/src/rate.ts", "old_string": "const limit = 100", "new_string": "const limit = 1000"}, "<tool_use_error>String to replace not found in file.</tool_use_error>")
+    test = ("Bash", {"command": "npm test -- rate"}, "FAIL src/rate.test.ts\n  ● limiter › allows burst of 500\n    Expected: 500\n    Received: 100\nTests: 1 failed, 11 passed")
+    reset = [("Bash", {"command": "git checkout -- src/rate.ts"}, ""),
+             ("Read", {"file_path": "/work/api/src/rate.ts"}, "1\texport const LIMIT = 100;\n2\texport function allow(n: number) { return Math.min(n, LIMIT); }"),
+             ("Edit", {"file_path": "/work/api/src/rate.ts", "old_string": "export const LIMIT = 100;", "new_string": "export const LIMIT = 500;"}, "The file /work/api/src/rate.ts has been updated."),
+             ("Bash", {"command": "npm test -- rate"}, "FAIL src/rate.test.ts\n  ● limiter › rejects above 1000\n    Expected: 1000\n    Received: 500\nTests: 1 failed, 11 passed"),
+             ("Bash", {"command": "git checkout -- src/rate.ts"}, "")]
+    return [edit, test] * 4 + reset + [edit, test] * 8
+
+def _r5_l22_airflow_retrigger(rounds=8):
+    # Re-triggers the same failed DAG run again and again; run ids carry the trigger time.
+    out = []
+    for i in range(rounds):
+        t = f"2026-12-03T10:{12 + 3 * i:02d}:{(17 * i) % 60:02d}.{_rng5.randint(100000, 999999)}+00:00"
+        rid = f"manual__{t}"
+        out.append(("airflow_trigger_dag_run", {"dag_id": "orders_daily", "dag_run_id": rid}, {"state": "queued", "dag_run_id": rid}))
+        out.append(("airflow_get_dag_run", {"dag_id": "orders_daily", "dag_run_id": rid}, {"state": "failed", "dag_run_id": rid}))
+        out.append(("airflow_get_task_logs", {"dag_id": "orders_daily", "dag_run_id": rid, "task_id": "load_orders", "try_number": 1},
+                    f"[{t[:19]}] ERROR - psycopg2.OperationalError: connection to server at \"warehouse\" (10.0.4.12), port 5432 failed: FATAL: password authentication failed for user \"etl\""))
+    return out
+
+REVIEW5_NORMAL: dict[str, Trace] = {
+    "N31 recruiting agent books 5 panel slots on one day (free/busy, then create)": _r5_n31_calendar(),
+    "N32 Slack triage bot: react + thread reply to 8 reports keyed by message ts": _r5_n32_slack(),
+    "N33 reading list: add + tag 9 books by ISBN-10": _r5_n33_books(),
+    "N34 SQS worker: 120 long polls (WaitTimeSeconds=20), messages in bursts": _r5_n34_sqs(),
+    "N35 backfill a daily Airflow DAG for 10 days via the REST API": _r5_n35_airflow(),
+}
+REVIEW5_LOOPS: dict[str, Trace] = {
+    "L17 new Gmail draft + send each try; To header always invalid": _r5_l17_gmail_drafts(),
+    "L18 new code sandbox each try; pandas missing every time": _r5_l18_sandbox(),
+    "L19 declined charge retried with a fresh idempotency key; customer re-read": _r5_l19_stripe(),
+    "L20 Read/Edit/pytest -v cycle with ~9 KB output and a new duration": _r5_l20_long_pytest(),
+    "L21 the same Edit/npm test cycle, a reset and real change, then the same cycle again": _r5_l21_same_cycle_twice(),
+    "L22 re-triggers a failing Airflow DAG; run ids carry the trigger time": _r5_l22_airflow_retrigger(),
+}
+
+
 def run(trace: Trace, **limits: Any) -> int | None:
     """Stop mode: the 1-based index of the blocked call, or None if it never trips."""
     b = Breaker(**{"on_loop": "stop", **limits})
@@ -630,6 +808,7 @@ SETS = [
     ("review 3", REVIEW3_NORMAL, REVIEW3_LOOPS),
     ("builder, round 3", BUILDER3_NORMAL, BUILDER3_LOOPS),
     ("review 4", REVIEW4_NORMAL, REVIEW4_LOOPS),
+    ("review 5", REVIEW5_NORMAL, REVIEW5_LOOPS),
 ]
 
 
@@ -668,8 +847,28 @@ def table() -> str:
     return "\n".join(rows)
 
 
+def threshold_table(sets: list[tuple[str, dict[str, Trace], dict[str, Trace]]] = SETS) -> str:
+    """The README's table of other ``loop_threshold`` values (stop mode, every
+    other setting at its default, all trace sets together)."""
+    normal = [tr for _, n, _ in sets for tr in n.values()]
+    loops = [tr for _, _, lp in sets for tr in lp.values()]
+    rows = [
+        f"| loop_threshold | false positives (of {len(normal)} normal) | loops caught (of {len(loops)}) | calls before a loop is flagged (avg) |",
+        "|---|---|---|---|",
+    ]
+    for t in (4, 5, 6, 7, 8):
+        flagged = sum(1 for tr in normal if run(tr, loop_threshold=t) is not None)
+        hits = [h for h in (run(tr, loop_threshold=t) for tr in loops) if h]
+        avg = sum(h - 1 for h in hits) / len(hits)
+        label = f"{t} (default)" if t == 6 else str(t)
+        rows.append(f"| {label} | {flagged} | {len(hits)} | {avg:.1f} |")
+    return "\n".join(rows)
+
+
 if __name__ == "__main__":
     print(table())
+    print()
+    print(threshold_table())
     print()
     for label, normal, loops in SETS:
         for name, tr in {**normal, **loops}.items():
