@@ -1,5 +1,9 @@
-"""Default settings against realistic traces from the builder and two
-independent reviews: no normal trace warned about, every loop caught."""
+"""Default settings against realistic traces from the builder and three
+independent reviews: no normal trace warned about, every loop caught, except
+the cases documented in README Limits."""
+
+import importlib.util
+from pathlib import Path
 
 import pytest
 
@@ -13,7 +17,22 @@ LOOPS = {f"{label}: {name}": tr for label, _, loops in SETS for name, tr in loop
 # exactly how a duplicate side effect with a new id each time looks
 # ("issue #41", "issue #42"), so the exact-repeat cap flags the 10th call.
 # A wait between polls clears it (tests/test_core.py).
-DOCUMENTED = {"review 3: N17 poll a fine-tuning job whose status includes elapsed time, 14 polls": 10}
+DOCUMENTED = {
+    "review 3: N17 poll a fine-tuning job whose status includes elapsed time, 14 polls": 10,
+    # Documented in README Limits: tools whose answer doesn't show the change,
+    # called back to back (a scroll that always answers the same, a move whose
+    # answer changes only in a number), look like a poll and are flagged.
+    "review 4: N25 browser agent scrolls a long feed 8 times (scroll answers the same; the page goes to the model), then extracts": 6,
+    "review 4: N26 game agent walks north 12 squares; only the position changes": 10,
+}
+
+# A 5-call round (beyond the cycle rule's 2-4) is only caught by the
+# exact-repeat cap, at its 6th round.
+LONG_ROUNDS = {"review 4: L15 five-call round that never lands (TodoWrite, Read, Grep, Edit fails, test fails)": 30}
+
+# Stuck, broken by a real fix, then stuck again on the same call: two stalls,
+# two warnings (review4 M2).
+TWO_STALLS = {"review 4: L13 same failing test run 8 times, a real fix, then stuck again for 40 runs"}
 
 # Documented in README Limits: a search that only adds filler words never
 # matches itself and the answer never changes. Only no_progress_steps (off by
@@ -50,9 +69,12 @@ def test_documented_miss_is_caught_only_with_no_progress_steps(name):
 def test_loops_are_warned_about_by_default_and_stopped_in_stop_mode(name):
     blocked = run(LOOPS[name])
     assert blocked is not None
-    assert blocked <= 13  # alternating cycles take two calls per counted repeat
+    if name in LONG_ROUNDS:
+        assert blocked == LONG_ROUNDS[name]
+    else:
+        assert blocked <= 13  # cycles take 2-4 calls per round
     stopped, warned = run_warn(LOOPS[name])
-    assert stopped is None and warned == 1  # one warning per stuck loop
+    assert stopped is None and warned == (2 if name in TWO_STALLS else 1)  # one warning per stall
 
 
 def test_table_matches_the_individual_runs():
@@ -73,3 +95,16 @@ def test_first_warning_is_exactly_where_stop_mode_stops(name):
             b.record_result(result, s)
     first = b.warnings[0].step.index if b.warnings else None
     assert first == run(trace)
+
+
+def test_review4_traces_are_an_exact_copy_of_the_review_file():
+    path = Path(__file__).parent / "review" / "test_round4.py"
+    if not path.exists():  # the sdist leaves tests/review out
+        pytest.skip("tests/review not present")
+    spec = importlib.util.spec_from_file_location("review_round4_copy_check", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    from realistic_traces import REVIEW4_LOOPS, REVIEW4_NORMAL
+
+    assert REVIEW4_NORMAL == mod.NORMAL4
+    assert REVIEW4_LOOPS == mod.LOOPS4

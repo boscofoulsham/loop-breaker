@@ -1006,3 +1006,25 @@ def test_repeat_rules_look_back_exactly_loop_window_steps():
     # the first "a" is 7 steps back from the third: inside a window of 7, not 6
     assert run(7) is True
     assert run(6) is False
+
+
+def test_documented_limits_of_the_cycle_rule():
+    # README Limits: a changing port in the test output hides a cycle (only the
+    # hard limits catch it); a batch keyed only by a time looks like a cycle.
+    b = Breaker(on_loop="stop")
+    for i in range(100):
+        b.record_result("def total(): ...", b.step("Read", {"file_path": "cart.py"}))
+        b.record_result("String to replace not found", b.step("Edit", {"file_path": "cart.py", "old_string": "a", "new_string": "b"}))
+        b.record_result(f"server on 127.0.0.1:{40000 + 7 * i}\nFAILED test_total", b.step("Bash", {"command": "pytest"}))
+    assert b.tripped is None
+    b = Breaker(on_loop="stop")
+    with pytest.raises(LoopDetected) as ei:
+        for h in range(14):
+            for tool, answer in (("run_backfill", "finished"), ("check_partition", "OK")):
+                b.record_result(answer, b.step(tool, {"table": "events", "hour": f"2026-11-01T{h:02d}:00:00Z"}))
+    assert ei.value.reason == "cycle" and ei.value.report.blocked.index == 6
+    b = Breaker(on_loop="stop")  # the same batch by plain date is fine
+    for d in range(1, 15):
+        for tool, answer in (("run_backfill", "finished"), ("check_partition", "OK")):
+            b.record_result(answer, b.step(tool, {"table": "events", "date": f"2026-11-{d:02d}"}))
+    assert b.tripped is None

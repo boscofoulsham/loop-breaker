@@ -110,7 +110,7 @@ The first line is the warning, logged on the `loop_breaker` logger (Python print
 
 **Always set a hard limit.** In warn mode nothing else ends a stuck run, and some frameworks' own limits are high: LangGraph's default `recursion_limit` is now 10,007.
 
-To act on warnings, pass `on_warning=` (called once per stuck loop with a `LoopWarning` that has `kind`, `message` and `step`; raise from it to stop the run with your own exception), or read `breaker.warnings`. To stop instead of warn, use `Breaker(..., on_loop="stop")`; the same script then ends at the 6th call:
+To act on warnings, pass `on_warning=` (called once per stall with a `LoopWarning` that has `kind`, `message` and `step`; raise from it to stop the run with your own exception), or read `breaker.warnings`. To stop instead of warn, use `Breaker(..., on_loop="stop")`; the same script then ends at the 6th call:
 
 ```text
 loop-breaker stopped [agent]: search was called 6 times with the same arguments in the last 6 steps, with nothing new in between
@@ -163,7 +163,7 @@ cap = LoopBreakerCapability(Breaker(max_steps=40, max_seconds=120))
 agent = Agent(model, capabilities=[cap])
 ```
 
-**CrewAI** (`pip install "loop-breaker[crewai]"`): execution hooks, registered while the `with` block is open. CrewAI swallows hook errors other than its own `HookAborted`, so the adapter blocks the tool call and then aborts the run at the next model call. Each crew run gets its own copy of the breaker, keyed by the Crew object the hooks see; `kickoff_for_each` copies the crew per input, so each input is its own run. Kicking off the same Crew object twice inside one `with` block shares a breaker.
+**CrewAI** (`pip install "loop-breaker[crewai]"`): execution hooks, registered while the `with` block is open. CrewAI swallows hook errors other than its own `HookAborted`, so the adapter blocks the tool call and then aborts the run at the next model call. The same goes for an exception you raise from `on_warning`: inside the `with` block it arrives as a `HookAborted` whose `__cause__` is your exception, and the `with` block re-raises your own exception. Each crew run gets its own copy of the breaker, keyed by the Crew object the hooks see; `kickoff_for_each` copies the crew per input, so each input is its own run. Kicking off the same Crew object twice inside one `with` block shares a breaker.
 
 ```python
 from loop_breaker import Breaker, find_trip
@@ -236,7 +236,7 @@ Every setting below is a flag (`loop-breaker replay --help`), plus `--json`.
 
 ## How it works
 
-`step(tool, args)` normalises the arguments (sorted keys, JSON strings parsed, floats rounded, `ignore_arg_keys` dropped) and hashes them. `record_result()` remembers the answer with timestamps, durations (`0.43s`, `12 ms`) and ids (UUIDs, `req_...`, `<...@mail>`, long hex) masked, so `1 failed in 0.43s` and `1 failed in 0.47s` are the same answer. Plain numbers are kept: a progress count going 5, 18, 33 is news.
+`step(tool, args)` normalises the arguments (sorted keys, JSON strings parsed, floats rounded, `ignore_arg_keys` dropped) and hashes them. `record_result()` remembers the answer with timestamps, dates, durations (`0.43s`, `12 ms`), ids (UUIDs, `req_...`, `<...@mail>`, long hex), memory addresses (`<Cart object at 0x7f3a2b1c4d50>`) and printed random seeds (`--randomly-seed=1234`) masked, so `1 failed in 0.43s` and `1 failed in 0.47s` are the same answer. Plain numbers are kept: a progress count going 5, 18, 33 is news.
 
 "Something new" means a call not seen before in this run, or an answer not seen before. Each rule counts from the last time something new happened, over the whole run (the last 2,000 calls), not a short window:
 
@@ -247,14 +247,14 @@ Every setting below is a flag (`loop-breaker replay --help`), plus `--json`.
 
   A wait in between makes it a poll, not a repeat: a call to a wait tool (`sleep`, `wait`, `delay`, `pause`... see `wait_tools`), or a call that sleeps itself (`sleep 30 && gh run view` in a `command` argument). A poll whose answer changes (`queued`, `running`, `done`) is not a loop either.
 - **Exact repeat** (`max_exact_repeats`, 10): the 10th call with exactly the same tool and arguments since anything new, even with waits in between. A new answer from that call resets the count, with one exception: if the call came straight back to itself and only numbers or ids changed (`issue #812`, then `issue #813`), that's how a duplicate side effect looks, so it still counts.
-- **Cycle** (`cycle_repeats`, 3): the same 2, 3 or 4 calls going round 3 times with the same (masked) answers, such as Read, Edit that fails, a test that fails the same way. Timestamps in the arguments are masked too, so a timestamped note in the cycle doesn't hide it.
+- **Cycle** (`cycle_repeats`, 3): the same 2, 3 or 4 calls going round 3 times with the same (masked) answers, such as Read, Edit that fails, a test that fails the same way. Times in the arguments (datetimes, clock times, durations, unix timestamps) are masked too, so a timestamped note in the cycle doesn't hide it. Ids and plain dates in the arguments are not, so a batch that makes the same 2 calls for each item (label then archive each email, run then check each day's backfill) is not a cycle.
 - **No progress** (`no_progress_steps`, off): N calls in a row with nothing new. Off by default because a batch of different writes that each answer "ok" has nothing new either.
 
-With `on_loop="warn"` (the default), the first rule to fire gives one warning; nothing more is reported until something new happens. The first warning is exactly where `on_loop="stop"` would have stopped. The hard limits stop the run in both modes. `record_usage()` adds tokens and cost (yours, or from `price_per_mtok`) and checks those budgets; wall time is checked on every event. Once tripped, every later `step`, `check` and `record_usage` raises the same exception until a new run starts. The work per call stays flat however long a stuck run goes on. No dependencies, no network calls, no telemetry. Thread-safe.
+With `on_loop="warn"` (the default), the first rule to fire gives one warning; nothing more is reported until something new happens, and the same loop is reported again only once it has been broken: the repeated call got a different answer (not just a new number straight after itself), or the cycle stopped going round. So an agent that re-runs a failing test, fixes it, and then gets stuck on the next failure of the same command gets a second warning. The first warning is exactly where `on_loop="stop"` would have stopped. The hard limits stop the run in both modes. `record_usage()` adds tokens and cost (yours, or from `price_per_mtok`) and checks those budgets; wall time is checked on every event. Once tripped, every later `step`, `check` and `record_usage` raises the same exception until a new run starts. The work per call stays flat however long a stuck run goes on. No dependencies, no network calls, no telemetry. Thread-safe.
 
 ### How well it does, and why the default is 6
 
-`tests/realistic_traces.py` has four sets of hand-written traces. The builder wrote 14 normal traces (polling, paging by URL, string page numbers and cursors, SQL per country, sibling and case-different files, refining a search, a flaky request, edit-and-test cycles) and 6 loops. Two independent reviewers, who were checking the detection rules, wrote 20 more normal traces (backoff retries, polls with and without a wait tool, test-fix-test runs, clicking "Next" through pages, an SWE-agent reproduce loop, computer-use screenshots, a shell poll with `sleep 30 &&`, a queue reader, a research run) and 10 more loops (a declined charge with a fresh request id each time, the same email sent again and again, edit flip-flops, Read/Edit/pytest cycles whose test output carries a new duration, searches rephrased with a request id in each answer). After the redesign the builder added 4 normal traces (15 file writes that each answer "ok", 15 welcome emails, 15 issue labels with no answer recorded, a job polled 30 times with a wait tool) and 2 duplicate side effects whose answer carries a number that goes up. With every setting at its default (`python tests/realistic_traces.py`):
+`tests/realistic_traces.py` has five sets of hand-written traces. The builder wrote 14 normal traces (polling, paging by URL, string page numbers and cursors, SQL per country, sibling and case-different files, refining a search, a flaky request, edit-and-test cycles) and 6 loops. Two independent reviewers, who were checking the detection rules, wrote 20 more normal traces (backoff retries, polls with and without a wait tool, test-fix-test runs, clicking "Next" through pages, an SWE-agent reproduce loop, computer-use screenshots, a shell poll with `sleep 30 &&`, a queue reader, a research run) and 10 more loops (a declined charge with a fresh request id each time, the same email sent again and again, edit flip-flops, Read/Edit/pytest cycles whose test output carries a new duration, searches rephrased with a request id in each answer). After the redesign the builder added 4 normal traces (15 file writes that each answer "ok", 15 welcome emails, 15 issue labels with no answer recorded, a job polled 30 times with a wait tool) and 2 duplicate side effects whose answer carries a number that goes up. A third reviewer added 10 more normal traces (label and archive each of 12 emails, assign and tag 10 tickets, a backfill per date, a coding agent fixing one test per round, a browser agent scrolling a feed, a game agent walking, order lookups and refunds, scrolling a file, a shell poll of a rising counter, a retried SQL timeout) and 6 more loops (Read/Edit/pytest cycles whose output shows an object address or a new random seed, a test that gets stuck again after a real fix, a form that keeps showing the same error, a 5-call round, the same Slack post again and again). Review 4's traces were written after the defaults were set; this round's change to the cycle rule was made because of three of them (the email, ticket and backfill batches). With every setting at its default (`python tests/realistic_traces.py`):
 
 | trace set | normal traces | flagged (false positives) | loops | caught | calls before a loop is flagged (avg) |
 |---|---|---|---|---|---|
@@ -262,21 +262,22 @@ With `on_loop="warn"` (the default), the first rule to fire gives one warning; n
 | review 2 | 10 | 0 | 5 | 4 | 6.5 |
 | review 3 | 10 | 1 | 5 | 5 | 6.2 |
 | builder, round 3 | 4 | 0 | 2 | 2 | 9.0 |
-| **all** | 38 | 1 | 18 | 17 | 6.2 |
+| review 4 | 10 | 2 | 6 | 6 | 10.7 |
+| **all** | 48 | 3 | 24 | 23 | 7.3 |
 
-"Flagged" means a warning at the defaults, which is the same as a stop with `on_loop="stop"`. The false positive is N17: 14 polls of a job straight after each other, with no wait, where only the elapsed seconds change. That is exactly what a duplicate side effect with a new id looks like, so the exact-repeat cap flags the 10th poll; a wait between polls clears it (see Limits). The missed loop is a search padded with filler words ("setup guide", "how to setup", "setup tutorial"...): string matching can't see that those mean the same thing, and only `no_progress_steps=10` (off by default) catches it, at the 12th call.
+"Flagged" means a warning at the defaults, which is the same as a stop with `on_loop="stop"`. The false positives: N17 is 14 polls of a job straight after each other, with no wait, where only the elapsed seconds change. That is exactly what a duplicate side effect with a new id looks like, so the exact-repeat cap flags the 10th poll; a wait between polls clears it. N25 (a `scroll_down` that always answers the same text, flagged at the 6th call) and N26 (a `move` whose answer changes only in the position, flagged at the 10th) are the same thing for tools that change state without saying so; `exclude_tools` clears them (see Limits). The 5-call round in review 4 is beyond the cycle rule (2-4 calls), so only the exact-repeat cap catches it, at call 30; that is most of why review 4's average is high. The missed loop is a search padded with filler words ("setup guide", "how to setup", "setup tutorial"...): string matching can't see that those mean the same thing, and only `no_progress_steps=10` (off by default) catches it, at the 12th call.
 
 Other values of `loop_threshold`, everything else at its default:
 
-| loop_threshold | false positives (of 38 normal) | loops caught (of 18) | calls before a loop is flagged (avg) |
+| loop_threshold | false positives (of 48 normal) | loops caught (of 24) | calls before a loop is flagged (avg) |
 |---|---|---|---|
-| 4 | 3 | 17 | 5.1 |
-| 5 | 2 | 17 | 5.6 |
-| 6 (default) | 1 | 17 | 6.2 |
-| 7 | 1 | 16 | 6.7 |
-| 8 | 1 | 16 | 7.1 |
+| 4 | 5 | 23 | 6.0 |
+| 5 | 4 | 23 | 6.7 |
+| 6 (default) | 3 | 23 | 7.3 |
+| 7 | 3 | 22 | 8.0 |
+| 8 | 3 | 22 | 8.6 |
 
-6 is the lowest value that adds no false positive: 5 also flags a poll that answers "processing" four times and then "ready". 7 misses six identical calls fired in one model message (no answers yet, so only the repeat rule can see them). These are hand-written traces, not a benchmark of real agents.
+6 is the lowest value with no more false positives than 7 or 8: 5 also flags a poll that answers "processing" four times and then "ready". 7 misses six identical calls fired in one model message (no answers yet, so only the repeat rule can see them). These are hand-written traces, not a benchmark of real agents.
 
 ## Settings
 
@@ -287,13 +288,13 @@ Other values of `loop_threshold`, everything else at its default:
 | `max_tokens` | off | input + output tokens |
 | `max_cost_usd` | off | spend; needs costs from `record_usage(cost=)`, the adapter, or `price_per_mtok` |
 | `on_loop` | `"warn"` | `"warn"`: log, call `on_warning`, keep going. `"stop"`: raise `LoopDetected` |
-| `on_warning` | none | called with a `LoopWarning` once per stuck loop |
+| `on_warning` | none | called with a `LoopWarning` once per stall; the same loop again only after it was broken |
 | `loop_threshold` | 6 | near-identical calls with nothing new in between (`None` = off) |
 | `similarity` | 0.85 | 0-1; `1.0` = exact matches only |
 | `max_exact_repeats` | 10 | identical calls since anything new, waits or not (`None` = off) |
 | `cycle_repeats` | 3 | rounds of a 2-4 call cycle with the same answers (`None` = off) |
 | `no_progress_steps` | off | N calls in a row with nothing new |
-| `loop_window` | whole run | only look back this many calls (the whole run is capped at the last 2,000); must be at least `loop_threshold`, `max_exact_repeats` and `cycle_repeats` |
+| `loop_window` | whole run | the repeat rules only look back this many calls (the whole run is capped at the last 2,000); must be at least `loop_threshold`, `max_exact_repeats` and `cycle_repeats`. The cycle rule always looks at the last 2-4 × `cycle_repeats` calls, whatever the window |
 | `exclude_tools` | none | tools never treated as loops; they still count towards `max_steps` |
 | `wait_tools` | `sleep`, `wait`, `wait_for`, `wait_seconds`, `delay`, `pause`, `time_sleep`, `asyncio_sleep` | tools that only pass time, matched in any case. Passing a list replaces the default one |
 | `ignore_arg_keys` | none | argument keys to ignore when comparing, at any depth (request ids, timestamps) |
@@ -305,8 +306,10 @@ Other values of `loop_threshold`, everything else at its default:
 - In warn mode only the hard limits end a run. Without `max_steps`, `max_seconds` or a budget, a stuck agent runs until the framework's own limit, which can be very high (LangGraph: 10,007 supersteps).
 - It checks at events: before a tool call, before and after a model call. It can't interrupt a single call that hangs. A stalled stream like the ones in [claude-code#26224](https://github.com/anthropics/claude-code/issues/26224) and [claude-code#46987](https://github.com/anthropics/claude-code/issues/46987) needs a client-side timeout, not this.
 - Token and cost budgets are checked after the model call that crossed them, so a run can go over by one call's worth.
-- Polls. A poll whose answer doesn't change at all is flagged at the 10th poll even with a wait between polls (9 go through), so a long job polled every 30 seconds gets a warning after about 5 minutes. A poll straight after itself, with no wait, whose answer changes only in a number (a progress count, elapsed time) is also flagged at the 10th call, because that's how a duplicate side effect with a new id looks. Without any wait and with the same answer, the 6th poll is flagged. Fixes: wait between polls (a wait tool, or a sleep in the command), raise `max_exact_repeats`, or put the status tool in `exclude_tools` (then only the hard limits apply to it).
-- What counts as "something new" is generous: any call or answer not seen before in the run, after masking timestamps, durations and ids. An answer that carries some other changing value (a counter, a random token) is new every time and hides a near-identical repeat; only a cycle with the same answers, the exact-repeat cap or the hard limits catch that. A duplicate side effect that alternates with another call, each answering with a new number, is not caught by loop detection at all.
+- Polls. A poll whose answer doesn't change at all is flagged at the 10th poll even with a wait between polls (with `on_loop="stop"`, 9 go through), so a long job polled every 30 seconds gets a warning after about 5 minutes. A poll straight after itself, with no wait, whose answer changes only in a number (a progress count, elapsed time) is also flagged at the 10th call, because that's how a duplicate side effect with a new id looks. Without any wait and with the same answer, the 6th poll is flagged. Fixes: wait between polls (a wait tool, or a sleep in the command), raise `max_exact_repeats`, or put the status tool in `exclude_tools` (then only the hard limits apply to it).
+- Tools whose answer doesn't show that anything changed are flagged when called back to back, like a poll: a `scroll_down` that always answers "Scrolled down the page" is flagged at the 6th call, and a `move` or `next` whose answer changes only in a number (a position) at the 10th. Key presses and other stateful steps behave the same. Put such tools in `exclude_tools` (then only the hard limits apply to them).
+- What counts as "something new" is generous: any call or answer not seen before in the run, after masking timestamps, dates, durations, ids, memory addresses and printed seeds. An answer that carries some other changing value (a counter, a port, a temp-dir name, a random token) is new every time. If the same call comes straight back and only numbers in its answer changed, it still counts towards the exact-repeat cap; otherwise such a value hides the loop: a near-identical repeat, or a cycle (Read, Edit, a test whose output shows a new port each run), and only the hard limits catch it. A duplicate side effect that alternates with another call, each answering with a new number, is not caught by loop detection at all.
+- The cycle rule masks times in arguments, so a batch keyed only by a time (backfill each hour of `2026-11-01T03:00:00Z`, with the same answers) looks like a cycle and is flagged at the 6th call. Turn the cycle rule off for such a run (`cycle_repeats=None`) or put the batch's tools in `exclude_tools`.
 - The similarity measure is cheap string matching, not semantics. "weather in Paris" and "what's the forecast for Paris" don't match, and a search padded with filler words is only caught with `no_progress_steps`. Code edits that differ only in whitespace or case inside a sentence do match.
 - Shell sleeps are recognised in arguments named `command`, `cmd`, `commands`, `script`, `code` or `argv` (or when the arguments are a plain string): `sleep N`, `Start-Sleep`, `timeout /t N`, `time.sleep(`, `asyncio.sleep(`, `setTimeout(`.
 - Cost is only known if something reports it. Pydantic AI reports a best-effort cost per response; for the other adapters set `price_per_mtok` or the report says "cost unknown" and `max_cost_usd` never fires.

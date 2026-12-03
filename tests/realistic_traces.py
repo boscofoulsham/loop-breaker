@@ -5,6 +5,8 @@ README (run ``python tests/realistic_traces.py`` to regenerate it).
 NORMAL / LOOPS were written by the builder. REVIEW_NORMAL / REVIEW_LOOPS
 (N1-N10, L1-L5) were written by an independent reviewer who hadn't seen the
 detection rules' tuning; the default is chosen on both sets together.
+REVIEW3_* and REVIEW4_* come from later independent reviews, BUILDER3_* from
+the builder after the round-3 redesign.
 
 Each trace is a list of (tool, args, result) in call order. ``result`` None
 means the result isn't known when the next call is made (parallel calls in
@@ -15,7 +17,9 @@ from __future__ import annotations
 
 import base64
 import json
+import random
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -422,6 +426,157 @@ REVIEW3_LOOPS: dict[str, Trace] = {
     ],
 }
 
+# --- written by the independent reviewer (round 4), copied verbatim from
+# tests/review/test_round4.py (tests/test_realistic.py checks the copy) ---
+# Per-item batches keyed by ids and dates, a scrolling browser agent, a game
+# agent, cycles hidden by object addresses and random seeds, a loop that
+# comes back after a real fix, a 5-call round.
+
+def _pytest_out(failed, passed, secs, head=""):
+    body = f"{failed} failed, {passed} passed" if failed else f"{passed} passed"
+    return f"{head}FAILED tests/test_cart.py::test_total - AssertionError\n==== {body} in {secs:.2f}s ===="
+
+
+_rng = random.Random(4)
+GMAIL_IDS = ["%016x" % _rng.getrandbits(64) for _ in range(12)]
+TICKETS = [str(uuid.UUID(int=_rng.getrandbits(128))) for _ in range(10)]
+ADDRS = ["0x7f%010x" % _rng.getrandbits(40) for _ in range(40)]
+SEEDS = [_rng.randint(2_000_000_000, 4_000_000_000) for _ in range(40)]
+FEED = ["post by @ana: launch day", "post by @raj: hiring", "post by @mei: benchmarks", "post by @tom: release notes"]
+
+
+def _cart_cycle4(out, rounds=15):
+    return [
+        s
+        for i in range(rounds)
+        for s in [
+            ("Read", {"file_path": "/work/app/src/cart.py"}, "def total(items):\n    return sum(i.price for i in items)\n"),
+            (
+                "Edit",
+                {"file_path": "/work/app/src/cart.py", "old_string": "return sum(i.price)", "new_string": "return sum(i.price * i.qty)"},
+                "<tool_use_error>String to replace not found in file.</tool_use_error>",
+            ),
+            ("Bash", {"command": "pytest -q tests/test_cart.py", "description": "Run cart tests"}, out(i)),
+        ]
+    ]
+
+
+N21 = "N21 inbox cleanup: label + archive 12 newsletters (Gmail message ids)"
+N22 = "N22 helpdesk triage: assign + tag 10 tickets keyed by UUID"
+N23 = "N23 backfill 14 daily partitions: run, then check"
+N25 = "N25 browser agent scrolls a long feed 8 times (scroll answers the same; the page goes to the model), then extracts"
+N26 = "N26 game agent walks north 12 squares; only the position changes"
+
+REVIEW4_NORMAL: dict[str, Trace] = {
+    N21: [
+        s
+        for g in GMAIL_IDS
+        for s in [
+            ("gmail_add_label", {"message_id": g, "label": "Newsletters"}, {"ok": True}),
+            ("gmail_archive", {"message_id": g}, {"ok": True}),
+        ]
+    ],
+    N22: [
+        s
+        for t in TICKETS
+        for s in [
+            ("assign_ticket", {"ticket_id": t, "team": "billing"}, "assigned"),
+            ("add_tag", {"ticket_id": t, "tag": "refund-request"}, "tagged"),
+        ]
+    ],
+    N23: [
+        s
+        for d in range(1, 15)
+        for s in [
+            ("run_backfill", {"table": "events", "date": f"2026-11-{d:02d}"}, "backfill finished"),
+            ("check_partition", {"table": "events", "date": f"2026-11-{d:02d}"}, "partition OK"),
+        ]
+    ],
+    "N24 Claude Code: TodoWrite, Read, Edit, pytest; one failure fixed per round": [
+        s
+        for i in range(8)
+        for s in [
+            (
+                "TodoWrite",
+                {"todos": [{"content": f"fix test {j}", "status": "completed" if j < i else "pending"} for j in range(8)]},
+                "Todos have been modified successfully.",
+            ),
+            ("Read", {"file_path": f"/work/app/src/mod{i}.py"}, f"<mod{i} source>"),
+            ("Edit", {"file_path": f"/work/app/src/mod{i}.py", "old_string": "return None", "new_string": f"return value_{i}"}, "The file has been updated."),
+            ("Bash", {"command": "pytest -q", "description": "Run tests"}, _pytest_out(7 - i, 30 + i, 1.2 + 0.05 * i)),
+        ]
+    ],
+    N25: (
+        [("scroll_down", {"amount": 1}, "Scrolled down the page by one page") for _ in range(8)]
+        + [("extract_content", {"goal": "list the posts"}, "\n".join(FEED * 8))]
+    ),
+    N26: [("move", {"direction": "north"}, {"position": [3, 4 + k], "hp": 20}) for k in range(12)],
+    "N27 support agent: look up 5 orders, refund 2": (
+        [("lookup_order", {"order_id": f"A-10{k:02d}"}, {"status": "delivered" if k % 2 else "late", "total": 20 + k}) for k in range(5)]
+        + [("refund_order", {"order_id": "A-1000", "amount": 20}, "refunded"), ("refund_order", {"order_id": "A-1002", "amount": 22}, "refunded")]
+    ),
+    "N28 SWE-agent scrolls through a 600-line file": (
+        [("open", {"path": "/repo/src/parser.py"}, "[File: /repo/src/parser.py (600 lines total)]\n1: import re\n...")]
+        + [
+            ("scroll_down", {}, f"[File: /repo/src/parser.py (600 lines total)]\n({100 * k} more lines above)\n{100 * k + 1}: def rule_{k}(tok):\n...")
+            for k in range(1, 6)
+        ]
+    ),
+    "N29 watch an error counter: `sleep 60 && curl metrics`, 12 times, count rising": [
+        ("Bash", {"command": "sleep 60 && curl -s localhost:9090/metrics | grep http_errors_total"}, f'http_errors_total{{code="500"}} {17 + 3 * k}')
+        for k in range(12)
+    ],
+    "N30 SQL agent: 3 queries, a timeout retried once, then success": [
+        ("run_sql", {"sql": "SELECT COUNT(*) FROM orders"}, "1204"),
+        ("run_sql", {"sql": "SELECT status, COUNT(*) FROM orders GROUP BY status"}, "delivered 1100, late 104"),
+        ("run_sql", {"sql": "SELECT * FROM orders o JOIN payments p USING (order_id) WHERE o.status = 'late'"}, "error: statement timeout"),
+        ("run_sql", {"sql": "SELECT * FROM orders o JOIN payments p USING (order_id) WHERE o.status = 'late'"}, "104 rows"),
+        ("run_sql", {"sql": "SELECT AVG(p.amount) FROM payments p"}, "41.07"),
+    ],
+}
+
+L11 = "L11 Read/Edit/pytest cycle; the failure shows an object address (0x...)"
+L12 = "L12 Read/Edit/pytest cycle; pytest-randomly prints a new seed each run"
+L13 = "L13 same failing test run 8 times, a real fix, then stuck again for 40 runs"
+L14 = "L14 browser agent clicks Submit, the form shows the same error"
+
+REVIEW4_LOOPS: dict[str, Trace] = {
+    L11: _cart_cycle4(lambda i: _pytest_out(1, 11, 0.4 + 0.01 * i).replace("AssertionError", f"assert <app.cart.Cart object at {ADDRS[i]}> == 30")),
+    L12: _cart_cycle4(lambda i: _pytest_out(1, 11, 0.4 + 0.01 * i, head=f"Using --randomly-seed={SEEDS[i]}\n")),
+    L13: (
+        [("Bash", {"command": "npm test -- cart"}, "FAIL cart total: expected 30, got 20")] * 8
+        + [("Edit", {"file_path": "src/cart.js", "old_string": "a", "new_string": f"b{i}"}, "The file has been updated.") for i in range(3)]
+        + [("Bash", {"command": "npm test -- cart"}, "FAIL cart discount: expected 5, got 0")] * 40
+    ),
+    L14: [
+        s
+        for _ in range(8)
+        for s in [
+            ("click_element_by_index", {"index": 17}, "Clicked button with index 17: Submit"),
+            ("extract_content", {"goal": "what does the form say"}, "Error: Phone number is required"),
+        ]
+    ],
+    "L15 five-call round that never lands (TodoWrite, Read, Grep, Edit fails, test fails)": [
+        s
+        for _ in range(15)
+        for s in [
+            ("TodoWrite", {"todos": [{"content": "fix cart total", "status": "in_progress"}]}, "Todos have been modified successfully."),
+            ("Read", {"file_path": "/work/app/src/cart.py"}, "<cart.py>"),
+            ("Grep", {"pattern": "qty", "path": "/work/app/src"}, "No matches found"),
+            (
+                "Edit",
+                {"file_path": "/work/app/src/cart.py", "old_string": "price)", "new_string": "price * qty)"},
+                "<tool_use_error>String to replace not found in file.</tool_use_error>",
+            ),
+            ("Bash", {"command": "npm test -- cart"}, "FAIL cart total: expected 30, got 20"),
+        ]
+    ],
+    "L16 posts the same Slack message again and again; each answer has a new ts": [
+        ("slack_post_message", {"channel": "C024BE91L", "text": "Deploy finished"}, {"ok": True, "ts": f"1733220{k:03d}.00{k:04d}"}) for k in range(15)
+    ],
+}
+
+
 # --- written by the builder in round 3, after the redesign ---
 # Batches of different side effects that each get the same acknowledgement
 # (why no_progress_steps is off by default), and duplicate side effects whose
@@ -474,6 +629,7 @@ SETS = [
     ("review 2", REVIEW_NORMAL, REVIEW_LOOPS),
     ("review 3", REVIEW3_NORMAL, REVIEW3_LOOPS),
     ("builder, round 3", BUILDER3_NORMAL, BUILDER3_LOOPS),
+    ("review 4", REVIEW4_NORMAL, REVIEW4_LOOPS),
 ]
 
 
