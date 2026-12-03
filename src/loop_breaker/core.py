@@ -68,6 +68,7 @@ _COST_EPSILON = 1e-9  # so 0.1 + 0.2 "exactly at" a 0.3 limit doesn't trip
 # broken and came back). A long-poll worker whose queue empties and refills
 # would otherwise warn after every idle gap for as long as it runs.
 _MAX_WARNINGS_PER_LOOP = 3
+_MASK_ARGS_LIMIT = 65_536  # longer (times-masked) arguments keep their ids for the cycle rule
 
 # Tools that only pass time. A call to one of them between two identical
 # calls makes the second one a poll rather than a repeat, and they are never
@@ -158,7 +159,8 @@ class Step:
     _excluded: bool = field(repr=False, default=False)
     _wait: bool = field(repr=False, default=False)
     _mfp: str = field(repr=False, default="")  # tool + args with times masked (the cycle rule)
-    _vfp: str = field(repr=False, default="")  # tool + args with times, dates and ids masked (anchored cycles)
+    _vfp: str = field(repr=False, default="")  # tool + args with times, dates and ids masked (see vfp())
+    _tm: str | None = field(repr=False, default=None)  # times-masked args, until vfp() needs them
     _shingles: frozenset[str] | None = field(repr=False, default=None)
     result: Any = field(repr=False, default=_UNSET)
     _result_fp: str | None = field(repr=False, default=None)
@@ -173,6 +175,15 @@ class Step:
         """A call not seen before, or a result not seen before (timestamps,
         durations and ids masked)."""
         return self._novel_call or self._result_novel is True
+
+    def vfp(self) -> str:
+        """Fingerprint with ids and dates in the arguments masked too. Only
+        the cycle rule needs it, and only for an anchored round, so it is
+        worked out on demand: masking costs more than the rest of a step."""
+        if not self._vfp:
+            self._vfp = fingerprint(self.tool, mask_volatile(self._tm)) if self._tm is not None else self._mfp
+            self._tm = None
+        return self._vfp
 
     def shingle_set(self) -> frozenset[str]:
         if self._shingles is None:
@@ -229,7 +240,9 @@ class Breaker:
       call came straight back (no wait) and only numbers or ids changed:
       "issue #41" then "issue #42" is a duplicate side effect.
     - cycle: the last ``cycle_repeats`` rounds of a 2-4 call pattern were
-      the same calls with the same (masked) results.
+      the same calls with the same (masked) results. Times in the arguments
+      are masked; ids and dates too, as long as one call of the round is the
+      same every round (a fresh draft or idempotency key each try).
     - no progress (off by default): ``no_progress_steps`` steps in a row
       with nothing new.
 
@@ -256,7 +269,8 @@ class Breaker:
             warning, nothing more is reported until something new happens,
             and the same loop is reported again only once it has been broken:
             the repeated call got a different answer, or the cycle stopped
-            going round). Raising from it stops the run with your exception.
+            going round; at most 3 warnings per loop in a run). Raising from
+            it stops the run with your exception.
         max_exact_repeats: see above (``None`` turns it off).
         cycle_repeats: rounds of a 2-4 call cycle that count as a loop
             (``None`` turns it off).
@@ -634,7 +648,6 @@ class Breaker:
         fp = fingerprint(tool, canon)
         times_masked = mask_times(canon)
         mfp = fingerprint(tool, times_masked)
-        vfp = fingerprint(tool, mask_volatile(times_masked))
         is_wait = tool.lower() in self.wait_tools or has_shell_sleep(norm)
         with self._lock:
             if self.tripped is not None:
@@ -656,7 +669,9 @@ class Breaker:
                 _excluded=tool in self.exclude_tools,
                 _wait=is_wait,
                 _mfp=mfp,
-                _vfp=vfp,
+                # Ids are only masked in arguments up to 64 KB: a fresh-id
+                # loop's calls are small, and masking costs ~0.5 ms per KB.
+                _tm=times_masked if len(times_masked) <= _MASK_ARGS_LIMIT else None,
             )
 
             if tokens is not None or cost is not None:
@@ -665,6 +680,9 @@ class Breaker:
             warnings = self._check_step(current)  # raises if the call must not run
             self.steps += 1
             self._history.append(current)
+            if self.cycle_repeats is not None and len(self._history) > 4 * self.cycle_repeats:
+                # out of the cycle rule's reach: it will never need vfp()
+                self._history[-4 * self.cycle_repeats - 1]._tm = None
             self._count(current)
             if len(self._seen_calls) < _SEEN_CAP:
                 self._seen_calls.add(fp)
@@ -863,8 +881,12 @@ class Breaker:
                     continue
                 if len({s._mfp for s in tail[:k]}) < 2:
                     continue  # one call repeated: that's a repeat, not a cycle
+                if not all(tail[j]._mresult is not None for j in range(need - 1)):
+                    continue
+                if not any(all(tail[p + r * k]._mfp == tail[p]._mfp for r in range(1, rounds)) for p in range(k)):
+                    continue  # no call is the same every round: a batch, not a cycle
                 same = all(
-                    tail[j]._vfp == tail[j - k]._vfp
+                    (tail[j]._mfp == tail[j - k]._mfp or tail[j].vfp() == tail[j - k].vfp())
                     and (
                         tail[j]._mresult is None
                         or tail[j - k]._mresult is None
@@ -872,10 +894,7 @@ class Breaker:
                     )
                     for j in range(k, need)
                 )
-                anchored = same and any(
-                    all(tail[p + r * k]._mfp == tail[p]._mfp for r in range(1, rounds)) for p in range(k)
-                )
-                if anchored and all(tail[j]._mresult is not None for j in range(need - 1)):
+                if same:
                     names = " -> ".join(s.tool for s in tail[:k])
                     out.append(
                         (
@@ -890,7 +909,7 @@ class Breaker:
                             rounds,
                             rounds,
                             # ids masked: a fresh id each round is still the same loop
-                            ("cycle", _rotation(tuple(s._vfp for s in tail[-k:]))),
+                            ("cycle", _rotation(tuple(s.vfp() for s in tail[-k:]))),
                         )
                     )
                     break

@@ -344,7 +344,8 @@ _DURATION = re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds|min|mins|min
 _UNIX = re.compile(r"\b1\d{9}(?:\d{3})?\b")  # unix timestamps (10 or 13 digits starting 1)
 
 # Only what changes with the clock. The cycle rule masks these in arguments
-# (a timestamped note in the cycle), but not ids or plain dates: labelling
+# (a timestamped note in the cycle). Ids and plain dates are masked there
+# only when one call of the round is the same every round (core.py): labelling
 # then archiving each email, or a backfill per date, is a batch of different
 # calls, not a cycle.
 _TIMES = [
