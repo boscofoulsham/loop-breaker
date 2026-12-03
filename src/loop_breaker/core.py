@@ -900,11 +900,10 @@ class Breaker:
                     continue
                 if not any(all(tail[p + r * k]._mfp == tail[p]._mfp for r in range(1, rounds)) for p in range(k)):
                     continue  # no call is the same every round: a batch, not a cycle
-                start = tail[0].index
                 same = all(
                     (
                         tail[j]._mfp == tail[j - k]._mfp
-                        or (tail[j].vfp() == tail[j - k].vfp() and self._fresh_ids(tail[j], tail[j - k], start))
+                        or (tail[j].vfp() == tail[j - k].vfp() and self._fresh_ids(tail[j], tail[j - k]))
                     )
                     and (
                         tail[j]._mresult is None
@@ -935,18 +934,20 @@ class Breaker:
                     break
         return out
 
-    def _fresh_ids(self, a: Step, b: Step, start: int) -> bool:
-        """``a`` and ``b`` (the same call a round apart) match only with ids
-        masked. Is the id that changed a fresh one made each round, rather
-        than the next item of a batch?
+    def _fresh_ids(self, a: Step, b: Step) -> bool:
+        """``a`` (the later call) and ``b`` (the same call a round earlier)
+        match only with ids masked. Is the id that changed a fresh one made
+        each round, rather than the next item of a batch?
 
         - An id of the wider shapes (``sbx_...``, compact tokens) counts only
           if a tool's answer showed it before the call: a tool made it.
-        - If both calls name an id that an answer showed before the cycle's
-          first call (``start``), they are items of a list the agent is
-          working through: a batch, not a loop. In a fresh-id loop the id is
-          first shown inside the loop (the create call's answer), or never
-          (an idempotency key).
+        - If an id that only the later call names was shown by an answer
+          before the earlier call ran, it is an item of a list the agent is
+          working through: a batch, not a loop. In a fresh-id loop the later
+          call's id is made after the earlier call ran (by the create call's
+          answer in between), or never shown (an idempotency key). This
+          doesn't depend on where the window starts, so a batch that re-reads
+          the same list before each item is a batch too.
         """
         shown = self._answer_ids
         only_a = (a._ids | a._wide) - (b._ids | b._wide)
@@ -956,18 +957,22 @@ class Breaker:
                 first = shown.get(t)
                 if first is None or first >= s.index:
                     return False
-        listed_a = any(shown.get(t, start) < start for t in only_a)
-        return not (listed_a and any(shown.get(t, start) < start for t in only_b))
+        return not any(shown.get(t, b.index) < b.index for t in only_a)
 
     @staticmethod
     def _only_fresh_id_changed(a: Step, b: Step, tail: list[Step]) -> bool:
         """The answers of ``a`` and ``b`` differ only in ids of the wider
         shapes (``sbx_...``, compact tokens), and the loop uses every one of
         those ids in its arguments: the create call of a fresh-id loop whose
-        ids aren't masked in answers."""
+        ids aren't masked in answers. The newest answer's own ids are let
+        off: the loop can't have used them yet (a failed answer that names
+        the id to retry with), so a steady loop matches on every call."""
         if a._wresult is None or a._wresult != b._wresult or a._wresult == a._mresult:
             return False
         changed = a._rwide ^ b._rwide
+        newest = next((s for s in reversed(tail) if s._mresult is not None), None)
+        if newest is not None:
+            changed -= newest._rwide
         used: set[str] = set()
         for s in tail:
             s.vfp()

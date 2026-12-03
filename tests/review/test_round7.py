@@ -13,7 +13,8 @@ framework adapter with stub models.
 Tests marked xfail(strict=True) are open findings in loop-breaker.review7.md:
 when one is fixed its xfail turns into an XPASS failure, so drop the marker
 then. Tests named *_where_it_is_today pin a finding's current behaviour so a
-change shows up.
+change shows up. Lows 3 and 4 were fixed after the review: their markers are
+dropped and their pins flipped to the fixed behaviour.
 
 Core tests run in any venv; framework tests skip unless that framework is
 installed, so run this file in each framework's venv too.
@@ -384,28 +385,27 @@ def _relist_batch():
 
 
 def test_low_relist_before_each_item_where_it_is_today():
-    # review7 Low 4. The listing that showed every id is the cycle's own first
-    # call, not "before the cycle began", so the first window counts the ids
-    # as fresh: flagged at 6 (round-6 code too). One listing before the batch
-    # clears it.
-    assert warned_at(_relist_batch()) == [6]
+    # review7 Low 4, fixed: a listed id is judged against the earlier call of
+    # the pair, not the window's first call, so the listing that is the
+    # window's own first call counts. Was flagged at 6 (round-6 code too).
+    # One listing before the batch still clears it.
+    assert warned_at(_relist_batch()) == []
+    assert stop_at(_relist_batch()) is None
     assert warned_at(_relist_batch()[:1] + _relist_batch()) == []
 
 
-@pytest.mark.xfail(strict=True, reason="review7 Low 4: re-reading the list before each item is flagged at 6 though an earlier answer listed every id")
 def test_low_relist_before_each_item_is_not_flagged():
     assert warned_at(_relist_batch()) == []
 
 
 def test_low_upload_retry_warns_three_times_in_five_calls_where_it_is_today():
-    # review7 Low 3. L52 is one steady loop, but the cycle doesn't match on
-    # every other call (the newest answer's retry id isn't in the arguments
-    # yet), so warn mode counts it as broken and resumed: 3 warnings in 5
-    # calls, the 3rd saying it won't warn again. Stop mode stops at 7.
-    assert warned_at(LOOPS7[L52]) == [7, 9, 11]
+    # review7 Low 3, fixed: the newest answer's own retry id is let off the
+    # "the loop uses it" check, so L52 matches on every call and is one
+    # steady loop: one warning at 7 (was 7, 9 and 11). Stop mode stops at 7.
+    assert warned_at(LOOPS7[L52]) == [7]
+    assert stop_at(LOOPS7[L52]) == 7
 
 
-@pytest.mark.xfail(strict=True, reason="review7 Low 3: a steady loop whose failed answer names the next id gets 3 warnings in 5 calls")
 def test_low_upload_retry_gets_one_warning():
     assert warned_at(LOOPS7[L52]) == [7]
 
