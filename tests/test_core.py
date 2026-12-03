@@ -1066,6 +1066,16 @@ def test_a_loop_with_a_fresh_id_in_its_args_is_caught():
     assert [(w.kind, w.step.index) for w in b.warnings] == [("cycle", 6)]
 
 
+def test_a_fresh_id_loop_that_keeps_coming_back_is_one_loop():
+    # Its signature masks the ids: broken by something new and resumed with
+    # new ids, it is the same loop, so it counts towards the 3-warning cap.
+    b = Breaker()
+    for k in range(6):
+        _fresh_id_rounds(b, 4)
+        b.record_result(f"pip says: attempt {k}", b.step("pip_install", {"package": "pandas", "try": k}))
+    assert [w.kind for w in b.warnings] == ["cycle"] * 3
+
+
 def test_a_batch_where_every_call_names_its_item_is_not_a_cycle():
     # The anchor matters: with no call the same every round, rounds that
     # match only with ids masked are a batch (review4 M1 stays fixed).
