@@ -1,0 +1,63 @@
+# Publish to PyPI. Runs only when started by hand (Actions tab, "Publish to
+# PyPI", "Run workflow"); never on push, tag or schedule.
+#
+# Uses PyPI trusted publishing, so there is no API token in the repo. One-time
+# setup on PyPI: add a (pending) trusted publisher for project "loop-breaker"
+# with owner boscofoulsham, repository loop-breaker, workflow publish.yml and
+# environment pypi. Create the "pypi" environment in the repo's settings
+# (required reviewers recommended).
+# https://docs.pypi.org/trusted-publishers/
+# https://packaging.python.org/en/latest/guides/publishing-package-distribution-releases-using-github-actions-ci-cd-workflows/
+
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip build
+      - run: python -m pip install -e ".[dev]"
+      - name: Tests (adapter tests skip without their framework; CI runs those)
+        run: python -m pytest
+      - name: Build the wheel and sdist
+        run: python -m build
+      - name: Smoke-test the wheel in a clean venv
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/python -m pip install dist/*.whl
+          /tmp/smoke/bin/loop-breaker --version
+          /tmp/smoke/bin/loop-breaker demo
+      - uses: actions/upload-artifact@v5
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  publish:
+    name: Upload to PyPI
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/loop-breaker
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: python-package-distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
