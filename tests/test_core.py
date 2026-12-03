@@ -974,3 +974,35 @@ def test_a_repeat_warns_again_only_after_the_same_call_gets_a_new_answer():
     for _ in range(8):
         b.record_result("FAIL discount", b.step("Bash", {"command": "npm test"}))
     assert [w.step.index for w in b.warnings] == [6, 25]  # 19 is the new answer; 20-25 the new stall
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+def test_cycles_are_caught_whatever_the_loop_window(k):
+    # review4 Low 3: a k-call cycle needs k * cycle_repeats calls, more than a
+    # small loop_window; the cycle rule keeps that many calls anyway.
+    calls = [("read", "grep", "ls", "cat")[i] for i in range(k)]
+    b = Breaker(on_loop="stop", loop_window=6, loop_threshold=None, max_exact_repeats=None)
+    with pytest.raises(LoopDetected) as ei:
+        for _ in range(10):
+            for c in calls:
+                b.record_result(f"{c} answer", b.step(c, {}))
+    assert ei.value.reason == "cycle" and ei.value.report.blocked.index == 3 * k
+
+
+def test_repeat_rules_look_back_exactly_loop_window_steps():
+    def run(window):
+        b = Breaker(on_loop="stop", loop_window=window, loop_threshold=3, max_exact_repeats=None, exclude_tools=["filler"])
+        b.record_result("f", b.step("filler", {"n": 1}))
+        b.record_result("x", b.step("a", {}))
+        for i in range(5):  # an excluded tool repeating one call: not progress
+            b.record_result("f", b.step("filler", {"n": 1}))
+        b.record_result("x", b.step("a", {}))
+        try:
+            b.step("a", {})
+        except LoopDetected:
+            return True
+        return False
+
+    # the first "a" is 7 steps back from the third: inside a window of 7, not 6
+    assert run(7) is True
+    assert run(6) is False

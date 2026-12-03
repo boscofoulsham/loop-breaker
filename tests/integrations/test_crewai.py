@@ -147,7 +147,31 @@ def test_default_warns_once_and_the_step_limit_stops_the_loop():
     trip = find_trip(ei.value)
     assert isinstance(trip, BudgetExceeded) and trip.reason == "steps", repr(ei.value)
     assert trip.report.steps == 12
-    # CrewAI appends its tool list to every 3rd observation, so the 3rd answer
-    # is new; counting restarts after it and the 6th match is call 9.
-    assert [(w.kind, w.step.index) for w in seen] == [("repeat", 9)]
+    # CrewAI appends its tool list to every 3rd observation; the adapter
+    # records the raw result instead (review4 M3), so the 6th call warns, as
+    # in the other adapters.
+    assert [(w.kind, w.step.index) for w in seen] == [("repeat", 6)]
     assert hooks.last_breaker.warnings == seen
+
+
+def test_raising_from_on_warning_ends_the_run_with_that_exception():
+    # review4 Low 4: CrewAI swallows hook errors, so the adapter blocks the
+    # tool call, ends the run at the next model call with HookAborted, and
+    # hands back the caller's own exception when the guard() block exits.
+    class Stop(Exception):
+        pass
+
+    def on_warning(w):
+        raise Stop(w.message)
+
+    inside = []
+    with pytest.raises(Stop) as ei:
+        with guard(Breaker(max_steps=40, on_warning=on_warning)) as hooks:
+            try:
+                kickoff(lambda n: "weather in Paris" if n % 2 else "Weather in Paris?")
+            except Exception as exc:
+                inside.append(exc)
+                raise
+    assert "6 times" in str(ei.value)
+    assert type(inside[0]).__name__ == "HookAborted" and inside[0].__cause__ is ei.value
+    assert hooks.last_breaker.steps == 6 and len(TOOL_RUNS) == 5  # the 6th call was blocked; no more ran

@@ -279,8 +279,7 @@ def test_m2_second_stall_alone_would_warn():
     assert warned_at(LOOPS4[L13]) == [6, 18]
 
 
-@pytest.mark.xfail(strict=True, reason="review4 Low 3: loop_window=10 silently turns off 4-call cycles (they need 12 steps)")
-def test_low_loop_window_too_small_for_a_cycle_is_rejected_or_works():
+def test_low_loop_window_too_small_for_a_cycle_is_rejected_or_works():  # review4 Low 3, fixed (works)
     trace = [s for _ in range(30) for s in [("read", {}, "x"), ("grep", {}, "none"), ("ls", {}, "a b"), ("cat", {}, "y")]]
     try:
         hits = warned_at(trace, loop_window=10, loop_threshold=None, max_exact_repeats=None)
@@ -527,20 +526,18 @@ def test_crewai_a_trace_without_cycles_matches_core():
 
 
 @needs_crewai
-@pytest.mark.xfail(strict=True, reason="review4 M3: CrewAI's format reminder on every 3rd result hides 2-call cycles from the adapter")
-def test_m3_crewai_sees_a_two_call_cycle():
+def test_m3_crewai_sees_a_two_call_cycle():  # review4 M3, fixed
     assert _crew(LOOPS4[L14])[0] == [6]
 
 
 @needs_crewai
-def test_m3_crewai_two_call_cycle_where_it_is_today():
-    # the reminder makes every 3rd answer "new": never caught in 16 calls
-    assert _crew(LOOPS4[L14])[0] == []
+def test_m3_crewai_matches_core_on_cycles_and_batches():  # review4 M3, fixed (was: L14 never caught)
+    for name in (L14, L11, N21):
+        assert _crew(ALL4[name])[0] == _core_first(ALL4[name]), name
 
 
 @needs_crewai
-@pytest.mark.xfail(strict=True, reason="review4 Low 4: CrewAI swallows an exception raised from on_warning")
-def test_low_raising_from_on_warning_stops_a_crewai_run():
+def test_low_raising_from_on_warning_stops_a_crewai_run():  # review4 Low 4, fixed
     class Stop(Exception):
         pass
 

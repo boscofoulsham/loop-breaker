@@ -22,6 +22,12 @@ API this relies on (checked against crewai 1.15.47):
   first blocks the tool, then aborts the run at the next model call.
 - Token counts: ``ctx.llm.get_token_usage_summary()`` is cumulative per LLM
   instance, so we record the difference since the last call.
+- Results: after-tool hooks get ``tool_result`` (the text the agent sees) and
+  ``raw_tool_result`` (what the tool returned; crewai/hooks/tool_hooks.py).
+  On the ReAct path CrewAI appends its tool list and format instructions to
+  every 3rd ``tool_result`` (crewai/tools/tool_usage.py, ``_remember_format``),
+  which would make every 3rd answer look new and hide cycles, so we record
+  ``raw_tool_result``, as CrewAI's own repeat check does.
 
 The hooks are global to the process while the ``with`` block is open. Two
 crews running at once in one process would share them.
@@ -72,6 +78,12 @@ def _abort(trip: BreakerTripped) -> HookAborted:
     return exc
 
 
+def _abort_with(error: BaseException) -> HookAborted:
+    exc = HookAborted(f"loop-breaker: on_warning raised {type(error).__name__}: {error}", source="loop-breaker")
+    exc.__cause__ = error
+    return exc
+
+
 class LoopBreakerHooks:
     """Registers CrewAI hooks that feed a Breaker. Use ``guard(breaker)``.
 
@@ -93,6 +105,9 @@ class LoopBreakerHooks:
         # utilities/agent_utils.py), so match on that; fall back to name+args.
         self._by_input: dict[int, tuple[Breaker, Step]] = {}
         self._by_call: dict[tuple[str, str], list[tuple[Breaker, Step]]] = {}
+        # An exception raised from on_warning, per breaker, to end the run at
+        # the next model call (CrewAI swallows it in a tool hook).
+        self._raised: dict[int, BaseException] = {}
         self._lock = threading.Lock()
         self._registered = False
 
@@ -121,6 +136,12 @@ class LoopBreakerHooks:
             step = breaker.step(ctx.tool_name, dict(ctx.tool_input or {}))
         except BreakerTripped as trip:
             raise _abort(trip) from trip
+        except Exception as exc:
+            # Raised from on_warning. CrewAI would swallow it, so block this
+            # tool call and end the run at the next model call.
+            with self._lock:
+                self._raised.setdefault(id(breaker), exc)
+            raise _abort_with(exc) from exc
         entry = (breaker, step)
         with self._lock:
             self._by_input[id(ctx.tool_input)] = entry
@@ -138,7 +159,9 @@ class LoopBreakerHooks:
                 queue.remove(entry)
             if not queue:
                 self._by_call.pop(key, None)
-        result = getattr(ctx, "tool_result", None)
+        result = getattr(ctx, "raw_tool_result", None)
+        if result is None:
+            result = getattr(ctx, "tool_result", None)
         if entry is None or (isinstance(result, str) and result.startswith(_CREWAI_REFUSAL)):
             return None
         entry[0].record_result(result, entry[1])
@@ -146,6 +169,10 @@ class LoopBreakerHooks:
 
     def before_llm(self, ctx: Any) -> None:
         breaker = self._breaker(ctx)
+        with self._lock:
+            raised = self._raised.get(id(breaker))
+        if raised is not None:
+            raise _abort_with(raised) from raised
         try:
             breaker.check()
         except BreakerTripped as trip:
@@ -218,10 +245,19 @@ class LoopBreakerHooks:
             self._last_usage.clear()
             self._by_input.clear()
             self._by_call.clear()
+            self._raised.clear()
         return self.register()
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
         self.unregister()
+        # A run ended by an exception from on_warning comes out of kickoff as
+        # CrewAI's HookAborted; give the caller their own exception back.
+        if exc is not None:
+            with self._lock:
+                raised = list(self._raised.values())
+            cause = exc.__cause__
+            if isinstance(exc, HookAborted) and cause is not None and any(cause is r for r in raised):
+                raise cause from exc
 
 
 def guard(breaker: Breaker, *, per_run: bool = True) -> LoopBreakerHooks:

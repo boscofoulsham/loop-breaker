@@ -234,8 +234,10 @@ class Breaker:
             at every event, so a single call that hangs is not interrupted.
         max_cost_usd: spend allowed, from costs you report or ``price_per_mtok``.
         max_tokens: input + output tokens allowed.
-        loop_window: how many recent steps loop detection may look back
+        loop_window: how many earlier steps the repeat rules may look back
             over. ``None`` (default) means the whole run (the last 2,000 steps).
+            The cycle rule always looks at the last ``k * cycle_repeats``
+            calls (up to 12 at the default), whatever the window.
         loop_threshold: near-identical calls that count as a repeat
             (``None`` turns it off).
         similarity: 0-1. How alike two calls' arguments must be to count as
@@ -389,7 +391,10 @@ class Breaker:
             self.cost_usd = 0.0
             self.cost_known = False
             self.tripped: BreakerTripped | None = None
-            self._history: deque[Step] = deque(maxlen=max(self.loop_window or _HISTORY_CAP, _RECENT_IN_REPORT))
+            # The cycle rule always needs the last 4 * cycle_repeats calls, so
+            # keep at least that many whatever loop_window says.
+            keep = max(self.loop_window or _HISTORY_CAP, _RECENT_IN_REPORT, 4 * (self.cycle_repeats or 0))
+            self._history: deque[Step] = deque(maxlen=keep)
             self.warnings: list[LoopWarning] = []
             self._warned: set[Any] = set()
             self._warned_since_progress = False
@@ -748,6 +753,12 @@ class Breaker:
             return False
         return no_word_swapped(a._words, b._words)
 
+    def _lookback(self) -> Iterable[Step]:
+        """Earlier steps the repeat rules may look at, newest first."""
+        if self.loop_window is None:
+            return reversed(self._history)
+        return itertools.islice(reversed(self._history), self.loop_window)
+
     def _loop_signals(self, current: Step) -> list[tuple[str, str, Any, Any, Any]]:
         out: list[tuple[str, str, Any, Any, Any]] = []
 
@@ -755,7 +766,7 @@ class Breaker:
         #    reset it; a new result from the same call does.
         if self.max_exact_repeats is not None:
             count, first, numbers_only = 1, current.index, False
-            for s in reversed(self._history):
+            for s in self._lookback():
                 if count >= self.max_exact_repeats:
                     break  # enough to flag it; no need to look further back
                 if s._wait and s._fp != current._fp:
@@ -786,7 +797,7 @@ class Breaker:
         # 2. Near-identical repeats with nothing new and no wait in between.
         if self.loop_threshold is not None and not current._wait:
             counted: list[Step] = []
-            for s in reversed(self._history):
+            for s in self._lookback():
                 if len(counted) + 1 >= self.loop_threshold:
                     break  # enough to flag it
                 if s.tool == current.tool and not s._excluded and self._near_identical(s, current):
