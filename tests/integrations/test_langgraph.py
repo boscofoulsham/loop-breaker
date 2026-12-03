@@ -203,3 +203,23 @@ def test_langchain_does_not_log_our_own_trips_as_callback_errors(caplog):
             config={"callbacks": [LoopBreakerCallback(Breaker(max_steps=20, on_warning=on_warning))]},
         )
     assert any("Mine(" in r.getMessage() for r in caplog.records if r.name == "langchain_core.callbacks.manager")
+
+
+def test_log_filter_checks_the_handler_and_the_exception():
+    # Only our own handler's own trips are dropped: the same message from
+    # another handler, or our handler raising something else, is kept.
+    import logging
+
+    from loop_breaker.langgraph import _DropOurTrips
+
+    LoopBreakerCallback(Breaker())  # registers the handler name
+    f = _DropOurTrips()
+
+    def rec(handler, text):
+        return logging.LogRecord("langchain_core.callbacks.manager", logging.WARNING, __file__, 1,
+                                 "Error in %s.%s callback: %s", (handler, "on_tool_start", text), None)
+
+    assert not f.filter(rec("LoopBreakerCallback", "LoopDetected('x')"))
+    assert not f.filter(rec("LoopBreakerCallback", "BudgetExceeded('x')"))
+    assert f.filter(rec("OtherHandler", "LoopDetected('x')"))
+    assert f.filter(rec("LoopBreakerCallback", "RuntimeError('boom')"))

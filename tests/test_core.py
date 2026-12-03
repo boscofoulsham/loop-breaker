@@ -1286,3 +1286,164 @@ def test_very_long_answers_are_compared_by_their_first_and_last_128_kb():
     with pytest.raises(LoopDetected):
         for i in range(12):
             b.record_result(head + str(i) + tail, b.step("Bash", {"command": "sleep 5 && cat out.log"}))
+
+
+# ------------------------------------------- review 7: listed ids and id shapes
+
+
+def _first_warning(trace, **kw):
+    b = Breaker(**kw)
+    for tool, args, result in trace:
+        s = b.step(tool, args)
+        if result is not None:
+            b.record_result(result, s)
+    return b.warnings[0].step.index if b.warnings else None
+
+
+def _uuid_n(i):
+    return f"6f1c2a4e-0b7d-4c1e-9a3f-{7919 * i + 1:012x}"
+
+
+def test_a_list_re_read_before_each_item_is_a_batch():
+    # review7 Low 4: listed ids are judged against the earlier call of the
+    # pair, not the window's first call, so a batch whose own first call is
+    # the listing (re-read before each item, same answer) is not flagged.
+    ids = [_uuid_n(i) for i in range(8)]
+    listing = {"issues": [{"id": i, "title": f"Stale issue {n}"} for n, i in enumerate(ids)]}
+    tr = []
+    for i in ids:
+        tr += [("list_issues", {"team": "ENG", "state": "open"}, listing),
+               ("add_label", {"issue_id": i, "label": "stale"}, {"success": True})]
+    assert _first_warning(tr) is None
+    assert _first_warning(tr, on_loop="stop") is None
+    # A fresh-id loop right after a listing of other ids is still caught at
+    # the same point relative to its start.
+    loop = []
+    for i in range(20, 30):
+        loop += [("create_session", {"template": "base"}, {"session": _uuid_n(i)}),
+                 ("use", {"session": _uuid_n(i)}, {"error": "browser crashed"})]
+    assert _first_warning(loop) == 6
+    assert _first_warning(tr[:1] + loop) == 7
+
+
+def test_a_failed_answer_naming_the_retry_id_is_one_steady_loop():
+    # review7 Low 3: each failed answer names the session id to retry with.
+    # The newest answer's id can't be in any arguments yet; it is let off,
+    # so the cycle matches on every call: one warning, not 3 in 5 calls.
+    sess = [f"us_{i:04d}Hn2kd91Xq7mZp4Lw8" for i in range(13)]
+    tr = [("start_upload", {"path": "/data/export.parquet"}, {"upload_session": sess[0]})]
+    for k in range(12):
+        tr += [("file_info", {"path": "/data/export.parquet"}, {"size": 73400320}),
+               ("upload_chunk", {"upload_session": sess[k], "offset": 0}, {"error": "checksum mismatch", "retry_with": sess[k + 1]})]
+    b = Breaker()
+    for tool, args, result in tr:
+        b.record_result(result, b.step(tool, args))
+    assert [(w.kind, w.step.index) for w in b.warnings] == [("cycle", 7)]
+    b = Breaker(on_loop="stop")
+    with pytest.raises(LoopDetected) as ei:
+        for tool, args, result in tr:
+            b.record_result(result, b.step(tool, args))
+    assert ei.value.report.blocked.index == 7
+
+
+def test_wider_id_shape_bounds():
+    # How it works: a short prefix with a digit in the rest, or a token of
+    # 16-64 letters and digits with both in it.
+    from loop_breaker.similarity import mask_volatile, mask_wide
+
+    def wide(s):
+        w: set[str] = set()
+        mask_wide(mask_volatile(s), w)
+        return s in w
+
+    for s in ("sbx_4kQ93nTz", "sess-8Hn2kd91", "r1800042377190366891", "a1b2c3d4e5f6g7h8", "g1" * 32):
+        assert wide(s), s
+    for s in (
+        "cus_NffrFeUfNV",  # prefix, no digit in the rest
+        "release-notesabcdef",
+        "a1b2c3d4e5f6g7h",  # 15 characters
+        "a1b2c3d4e5f6",  # 12
+        "g1" * 32 + "h",  # 65
+        "internationalization",  # letters only
+        "ABCDEFGHIJKLMNOPQRST",
+    ):
+        assert not wide(s), s
+    # plain digit runs: 12 or more are ids, 11 are not
+    assert mask_volatile("run 123456789012") == "run <id>"
+    assert mask_volatile("run 12345678901") == "run 12345678901"
+
+
+def test_ids_listed_in_a_long_answer_are_still_batch_items():
+    # An answer over 8 KB is hashed, not kept, but the ids in it count as
+    # listed, so a batch over them is not flagged.
+    ids = [_uuid_n(i) for i in range(12)]
+    listing = "\n".join(f"{i}  Stale issue number {n}: " + "lorem ipsum " * 60 for n, i in enumerate(ids))
+    assert len(listing) > 8192
+    tr = [("search", {"q": "is:open label:stale"}, {"content": [{"type": "text", "text": listing}]})]
+    for i in ids:
+        tr += [("get_states", {"team": "ENG"}, {"states": ["Todo", "Done"]}),
+               ("move", {"id": i, "state": "Done"}, {"ok": True})]
+    assert _first_warning(tr) is None
+
+
+def test_a_wide_key_echoed_only_by_its_own_answer_is_not_tool_made():
+    # A wider-shape id counts as fresh only if an answer showed it before the
+    # call that uses it. An idempotency key the failing answer echoes was made
+    # by the client: not recognised (Limits: an unlisted prefix no answer
+    # showed).
+    tr = []
+    for i in range(12):
+        k = f"idem_{i:04d}Hn2kd91Xq7mZ"
+        tr += [("get_customer", {"id": "c1"}, {"ok": 1}),
+               ("charge", {"customer": "c1", "idempotency_key": k}, {"error": "card_declined", "idempotency_key": k})]
+    assert _first_warning(tr) is None
+
+
+@pytest.mark.parametrize("n_ids,first", [(16, 6), (17, None)])
+def test_an_answer_with_more_than_16_changing_wide_ids_is_news(n_ids, first):
+    def sid(i, j):
+        return f"sbx_{i:03d}{j:02d}Qm7kTz"
+
+    tr = []
+    for i in range(10):
+        ids = {f"k{j}": sid(i, j) for j in range(n_ids)}
+        tr += [("create", {"t": "x"}, ids), ("use", ids, "boom")]  # every id is used
+    assert _first_warning(tr) == first
+
+
+def test_going_round_a_listed_set_is_caught_only_by_the_repeat_rules():
+    # Limits: each listed volume tried in turn, then the list again. Only
+    # the exact-repeat cap on the re-read catches it (call 20). With a fresh
+    # idempotency key on each try, 3 saved cards in turn are never caught;
+    # ignore_arg_keys brings the catch back (call 18).
+    vols = [_uuid_n(i) for i in range(4)]
+    tr = [("list_volumes", {"project": "web"}, {"volumes": [{"id": v, "status": "in-use"} for v in vols]})]
+    for _ in range(6):
+        for v in vols:
+            tr += [("get_server", {"name": "srv-web-01"}, {"status": "running"}),
+                   ("attach_volume", {"server": "srv-web-01", "volume_id": v}, {"error": "volume is attached"})]
+    assert _first_warning(tr) == 20
+    cards = [_uuid_n(100 + i) for i in range(3)]
+    tr = [("list_payment_methods", {"customer": "cus_9s6XKzkNRiz8i3"}, {"data": [{"id": c} for c in cards]})]
+    for r in range(30):
+        tr += [("get_customer", {"id": "cus_9s6XKzkNRiz8i3"}, {"delinquent": False}),
+               ("create_payment_intent", {"payment_method": cards[r % 3], "amount": 4900, "idempotency_key": _uuid_n(500 + r)},
+                {"error": {"code": "card_declined"}})]
+    assert _first_warning(tr) is None
+    assert _first_warning(tr, ignore_arg_keys=["idempotency_key"]) == 18
+
+
+def test_ten_digit_run_ids_starting_with_1_are_ids_and_eleven_digit_ones_are_not():
+    # Limits: a fresh plain-number id of up to 11 digits isn't recognised,
+    # except a 10-digit one starting with 1 (read as a unix time).
+    def loop(make):
+        tr = []
+        for k in range(10):
+            tr += [("dispatch", {"wf": "deploy"}, {"run_id": make(k)}), ("get_run", {"run_id": make(k)}, {"status": "failure"})]
+        return tr
+
+    assert _first_warning(loop(lambda k: 1764000000 + 7919 * k)) == 6
+    assert _first_warning(loop(lambda k: 2764000000 + 7919 * k)) is None
+    assert _first_warning(loop(lambda k: 19764000000 + 7919 * k)) is None
+    for p in ("request_", "message_", "event_"):  # listed prefixes the README names
+        assert _first_warning(loop(lambda k: f"{p}a1b2c{k}{k}{k}")) == 6, p
