@@ -4,6 +4,8 @@ A circuit breaker for AI agents: hard limits on steps, wall time, tokens and cos
 
 Loop detection is a heuristic. It can't know what your agent is trying to do, so by default it only warns (a log line, a callback, a section in the report). The hard limits are exact and always stop the run. Turn on `on_loop="stop"` once you trust the warnings on your own runs.
 
+**Want to try it?** Follow the [Quick start](#quick-start-about-3-minutes).
+
 ## The problem
 
 Agents get stuck. They call the same tool with the same arguments again and again, or keep rephrasing a search that returns nothing, and every turn costs tokens. The built-in limits don't always hold: in Agno, `tool_call_limit` blocks the tools but the model keeps getting called ([agno#8304](https://github.com/agno-agi/agno/issues/8304)); in n8n, retry-on-fail after "max iterations" can restart the agent indefinitely ([n8n#37779](https://github.com/n8n-io/n8n/issues/37779)); Gemini CLI had to add loop detection for models that repeat themselves ([gemini-cli#3934](https://github.com/google-gemini/gemini-cli/issues/3934)). And a [Show HN on agent guardrails](https://news.ycombinator.com/item?id=48192383) (retry nudges, step enforcement, max-iteration errors) is a good read on why limits with context matter.
@@ -54,14 +56,82 @@ loop-breaker stopped [toy-agent]: hit max_steps=12; step 13 (search {"query": "W
 
 The toy agent in `loop-breaker demo` is scripted (no API key, no network). At turn 8 it has made the 6th near-identical search in a row with nothing new coming back, so it gets a warning. It keeps going, as a real agent would, until `max_steps=12` stops it.
 
-## Quickstart
+## Quick start (about 3 minutes)
+
+**You need:** [Python 3.10 or newer](https://www.python.org/downloads/) and a terminal. No API key, no account and no Claude Code needed: the demo and the example replay are scripted and run offline.
+
+### 1. Install
 
 ```bash
-pip install agent-loop-breaker  # Python 3.10+, no dependencies
+python3 -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install agent-loop-breaker
+```
+
+The package on PyPI is `agent-loop-breaker` (the name `loop-breaker` was too close to an existing project). The command it installs is `loop-breaker`, and you import it as `loop_breaker`. To work from a clone instead:
+
+```bash
+git clone https://github.com/boscofoulsham/loop-breaker.git
+cd loop-breaker
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+### 2. Check it works
+
+```bash
+loop-breaker --version
+```
+
+You should see `loop-breaker 0.1.0`.
+
+### 3. Try it
+
+Watch a scripted toy agent get stuck and be stopped:
+
+```bash
 loop-breaker demo
 ```
 
-The package on PyPI is `agent-loop-breaker` (the name `loop-breaker` was too close to an existing project); you import it as `loop_breaker`. From a clone: `pip install -e .` instead of the first line.
+It ends with a report like this:
+
+```text
+loop-breaker stopped [toy-agent]: hit max_steps=12; step 13 (search {"query": "Weather in Paris"}) was not run
+  usage    12 steps run | 0.0s | 23,075 tokens | $0.0747
+```
+
+Now replay a recorded Claude Code run that got stuck between a failing edit and a failing test:
+
+```bash
+loop-breaker replay --example
+```
+
+```text
+replayed claude trace: 18 tool calls in file
+would have warned 1 time; with --on-loop stop it would have stopped before tool call 9 of 18
+```
+
+The command exits with code 3 here, which means "loop warnings only". That is normal, not an error. Add `--on-loop stop` to see the run stopped at call 9 (exit code 2), or `--max-steps 5` to see a hard limit stop it.
+
+To replay your own run, record it with `claude -p "your task" --output-format stream-json --verbose > run.jsonl`, then run `loop-breaker replay run.jsonl`. See [Replay a recorded run](#replay-a-recorded-run) for the file formats.
+
+### 4. Use it in your own agent
+
+See [Use it in your own agent](#use-it-in-your-own-agent) below. For LangGraph, OpenAI Agents SDK, Pydantic AI and CrewAI, see [Framework adapters](#framework-adapters).
+
+### If something goes wrong
+
+| What you see | Fix |
+|---|---|
+| `command not found: loop-breaker` | Activate the virtual environment again (`source .venv/bin/activate`), or run `python3 -m loop_breaker demo`. |
+| `ERROR: Package 'agent-loop-breaker' requires a different Python` | Your Python is older than 3.10. Install a newer one from [python.org](https://www.python.org/downloads/) and redo step 1. |
+| `pip: command not found` | Use `python3 -m pip install agent-loop-breaker` instead. |
+| `loop-breaker: can't read FILE: No such file or directory` | Check the path to your `.jsonl` file, or use `--example`. |
+| `loop-breaker: replay needs a FILE (or - for stdin, or --example)` | Give `replay` a file, or add `--example`. |
+| Exit code 3 after `replay` | Loop warnings only. Nothing is broken. |
+
+## Use it in your own agent
 
 In your own agent loop, call `breaker.step()` before each tool call, `breaker.record_result()` after it, and `breaker.record_usage()` after each model call. Or wrap your tools with `@breaker.guard`, which does the first two for you:
 
